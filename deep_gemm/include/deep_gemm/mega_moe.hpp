@@ -396,8 +396,20 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     });
 
     timer.end(AIV_FINAL_REDUCE_POLL);
-    // Performance ablation: omit the final peer-completion wait.
-    // Scratch reuse is intentionally unsafe; measure with correctness checks disabled.
+    // Empty ranks also wait for peer writes before the next invocation reuses scratch
+    timer.start(AIV_FINAL_CROSS_RANK_WAIT);
+    for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
+        const auto ready_prefix_ptr = kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx);
+        comm::wait_until([&]() __aicore__ {
+            if (asc_load_dev(ready_prefix_ptr) == ~uint64_t{0})
+                return true;
+            comm::backoff();
+            return false;
+        }, [&]() __aicore__ {
+            comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx, asc_load_dev(ready_prefix_ptr), true);
+        });
+    }
+    timer.end(AIV_FINAL_CROSS_RANK_WAIT);
 }
 
 // AIV0: FP4 weights -> FP8 NZ -> L1B
@@ -759,10 +771,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     timer.start(AIC_END_SYNC);
     if constexpr (kHasSharedExperts)
         asc_sync_data_barrier(DSB_DDR);
-    asc_sync_block_wait(PIPE_S, kCleanupReadyID);
-    // Each AIC has observed both local readers; join before clearing shared controls.
+    // Performance ablation: clear controls without waiting for AIV readers or peer AICs.
+    // Correctness is intentionally not preserved.
     asc_sync_inter_arrive(PIPE_MTE2, kPayloadRetiredID);
-    asc_sync_inter_wait(PIPE_S, kPayloadRetiredID);
     timer.end(AIC_END_SYNC);
     for (uint32_t stage_idx = 0; stage_idx < layout::kNumProgressStages; ++ stage_idx)
         for (uint32_t counter_idx = core_idx; counter_idx < (num_shared_m_blocks + num_routed_m_blocks) * layout::kNumProgressShards; counter_idx += kNumAICores)
