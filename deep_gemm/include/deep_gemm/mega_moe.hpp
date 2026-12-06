@@ -103,6 +103,7 @@ constexpr PipeEvent<PIPE_V, PIPE_MTE2> kReduceInputsEmpty{5};
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kOutputRowEmpty{5};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kEarlyReduceReadsDone{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCommDone{3};
+constexpr uint32_t kCleanupReadyID = 4;
 
 // CANN 9.2 forwards mode 12 but does not name write-through-share in its C API enum
 constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
@@ -394,8 +395,20 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     });
 
     timer.end(AIV_FINAL_REDUCE_POLL);
-    // The following cleanup kernel waits for all peer writes before reusing scratch.
-
+    // Empty ranks also wait for peer writes before the next invocation reuses scratch
+    timer.start(AIV_FINAL_CROSS_RANK_WAIT);
+    for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
+        const auto ready_prefix_ptr = kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx);
+        comm::wait_until([&]() __aicore__ {
+            if (asc_load_dev(ready_prefix_ptr) == ~uint64_t{0})
+                return true;
+            comm::backoff();
+            return false;
+        }, [&]() __aicore__ {
+            comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx, asc_load_dev(ready_prefix_ptr), true);
+        });
+    }
+    timer.end(AIV_FINAL_CROSS_RANK_WAIT);
 }
 
 // AIV0: FP4 weights -> FP8 NZ -> L1B
@@ -754,10 +767,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 timer.annotate(AIC_GMM1_ISSUE, gemm_trace, pool_block_idx);
         }
     }
-    // Retirement and control reset run after this entire mixed kernel completes.
+    // Matched control: retain retirement waits; reset still runs in the following kernel.
     timer.start(AIC_END_SYNC);
     if constexpr (kHasSharedExperts)
         asc_sync_data_barrier(DSB_DDR);
+    asc_sync_block_wait(PIPE_S, kCleanupReadyID);
+    // Retain the original AIC rendezvous for the matched synchronization control.
+    asc_sync_inter_arrive(PIPE_MTE2, kPayloadRetiredID);
+    asc_sync_inter_wait(PIPE_S, kPayloadRetiredID);
     timer.end(AIC_END_SYNC);
 }
 
@@ -1676,6 +1693,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 #endif
                                                            );
     }
+    asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
+
     // Drain output stores before the following cleanup kernel can reset controls.
     timer.start(AIV_OUTPUT_SYNC);
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
