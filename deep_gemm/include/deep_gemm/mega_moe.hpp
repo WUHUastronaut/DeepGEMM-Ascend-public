@@ -396,20 +396,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     });
 
     timer.end(AIV_FINAL_REDUCE_POLL);
-    // Empty ranks also wait for peer writes before the next invocation reuses scratch
-    timer.start(AIV_FINAL_CROSS_RANK_WAIT);
-    for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
-        const auto ready_prefix_ptr = kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx);
-        comm::wait_until([&]() __aicore__ {
-            if (asc_load_dev(ready_prefix_ptr) == ~uint64_t{0})
-                return true;
-            comm::backoff();
-            return false;
-        }, [&]() __aicore__ {
-            comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx, asc_load_dev(ready_prefix_ptr), true);
-        });
-    }
-    timer.end(AIV_FINAL_CROSS_RANK_WAIT);
+    // Performance ablation: omit the final peer-completion wait.
+    // Scratch reuse is intentionally unsafe; measure with correctness checks disabled.
 }
 
 // AIV0: FP4 weights -> FP8 NZ -> L1B
