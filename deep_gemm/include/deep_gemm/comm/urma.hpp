@@ -26,6 +26,47 @@ struct State {
     Peer peers[kNumRanks];
 };
 
+// Register-resident CQ drain state so final CQE retirement overlaps with UB-reusing combine reduction.
+struct DrainState {
+    uint64_t cq, cq_tail, cq_doorbell, sq_tail;
+    uint32_t sq_depth, cq_depth, cqe_bytes;
+    uint32_t completed, completions;
+
+    template <uint32_t kNumRanks>
+    static __aicore__ __forceinline__ DrainState capture(const __ubuf__ State<kNumRanks>* state) {
+        return {
+            state->cq, state->cq_tail, state->cq_doorbell, state->sq_tail,
+            state->sq_depth, state->cq_depth, state->cqe_bytes,
+            state->completed, state->completions,
+        };
+    }
+
+    __aicore__ __forceinline__ bool done() const {
+        return completed == completions;
+    }
+
+    __aicore__ __forceinline__ bool poll_one() {
+        if (completed == completions)
+            return true;
+        const uint32_t tail = completed;
+        const auto cqe = reinterpret_cast<__gm__ uint32_t*>(cq +
+            static_cast<uint64_t>(tail & (cq_depth - 1)) * cqe_bytes);
+        const uint32_t header = asc_load_dev(cqe);
+        if (((header >> 2) & 1) == ((tail & cq_depth) != 0))
+            return false;
+        assert((header >> 16) == 0);
+        const auto sq_tail_ptr = reinterpret_cast<__gm__ uint32_t*>(sq_tail);
+        const uint32_t prev_sq_tail = asc_load_dev(sq_tail_ptr);
+        const uint32_t completed_slot = asc_load_dev(cqe + 1) & (sq_depth - 1);
+        const uint32_t completed_head = prev_sq_tail + ((completed_slot - prev_sq_tail) & (sq_depth - 1)) + 1;
+        ++ completed;
+        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_tail), completed);
+        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_doorbell), completed & 0x00ffffffu);
+        asc_store_dev(sq_tail_ptr, completed_head);
+        return completed == completions;
+    }
+};
+
 template <uint32_t kNumRanks, uint32_t kNumWQEStages, uint32_t kNumWQEPerStage, const auto& kWQEDone>
 struct Jetty {
     static_assert(kNumWQEStages > 0 and kNumWQEPerStage > 0);

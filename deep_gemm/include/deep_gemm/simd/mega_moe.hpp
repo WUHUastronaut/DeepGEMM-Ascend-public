@@ -157,6 +157,48 @@ __simd_callee__ inline void load_as_float(vector_float& value, __ubuf__ rmsnorm_
     }
 }
 
+// Fill a UB sentinel buffer with 0xFF bytes (0xFFFF BF16 sentinels).
+template <uint32_t kNumBytes>
+__simd_vf__ inline void vf_fill_sentinel(__ubuf__ uint32_t* dst) {
+    static_assert(kNumBytes % sizeof(vector_uint32_t) == 0);
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t value;
+    asc_duplicate_scalar(value, layout::kCombineSentinelU32);
+    auto ptr = dst;
+    for (uint32_t offset = 0; offset < kNumBytes; offset += sizeof(vector_uint32_t))
+        asc_storealign_postupdate(ptr, value, sizeof(vector_uint32_t) / sizeof(uint32_t), mask);
+}
+
+// Compute max_u16 across num_channels BF16 elements (0xFFFF iff any element is still a sentinel).
+__simd_vf__ inline void vf_check_sentinel(__ubuf__ bfloat16_t* row, uint32_t num_channels,
+                                          __ubuf__ uint16_t* status, uint32_t status_idx) {
+    constexpr uint32_t kVec = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    auto ptr = reinterpret_cast<__ubuf__ uint16_t*>(row);
+    vector_uint16_t acc0, acc1;
+    asc_loadalign_postupdate(acc0, ptr, kVec);
+    uint32_t ch = kVec;
+    if (ch < num_channels) {
+        asc_loadalign_postupdate(acc1, ptr, kVec);
+        ch += kVec;
+        for (; ch + kVec < num_channels; ch += 2 * kVec) {
+            vector_uint16_t v0, v1;
+            asc_loadalign_postupdate(v0, ptr, kVec);
+            asc_loadalign_postupdate(v1, ptr, kVec);
+            asc_max(acc0, acc0, v0, mask);
+            asc_max(acc1, acc1, v1, mask);
+        }
+        if (ch < num_channels) {
+            vector_uint16_t v0;
+            asc_loadalign_postupdate(v0, ptr, kVec);
+            asc_max(acc0, acc0, v0, mask);
+        }
+        asc_max(acc0, acc0, acc1, mask);
+    }
+    asc_reduce_max(acc0, acc0, mask);
+    asc_storealign_1st(status, acc0, static_cast<int32_t>(status_idx));
+}
+
 // Combine BF16 inputs in their fixed route order; input stride is num_channels
 template <bool kRMSNorm, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,

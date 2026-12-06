@@ -32,6 +32,10 @@ constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
+// Unwritten routed combine slots hold BF16 -NaN (0xFFFF), never produced by valid GEMM outputs
+constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
+constexpr uint32_t kCombineSentinelU32 = 0xffffffffu;
+constexpr uint64_t kCombineSentinelU64 = 0xffffffffffffffffull;
 
 // Routed progress counts cores or GEMM N blocks
 enum ProgressStage : uint32_t {
@@ -311,9 +315,12 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot
+    // One BF16 slot per route (0xFF sentinel-initialized); shared output stays separate
     Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+        next_offset, static_cast<uint64_t>(config.num_topk) * config.num_max_tokens_per_rank * config.hidden,
+        kNumBufferAlignmentBytes};
+    Buffer<bf16_t> shared_output{
+        next_offset, config.num_shared_experts > 0 ? static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.hidden : 0,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens
