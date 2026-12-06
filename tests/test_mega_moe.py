@@ -320,7 +320,8 @@ def sync_before_forward(group):
 def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sample_csv=None):
     sync_before_forward(case.buffer.group)
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
-    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency, timer=timer), sample_csv=sample_csv)
+    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency, timer=timer), sample_csv=sample_csv,
+                   sample_end_kernel='mega_moe_cleanup_impl' if sample_csv is not None else None)
     on_us = profile(partial(case.run_fused, low_latency=low_latency, timer=timer)).dur_us if case.rms_weight is not None else 0.0
     baseline_us = 0.0
     if case.ep_buffer is not None and not skip_baseline_timing:
@@ -501,7 +502,8 @@ def test(local_rank, args):
                         sample = trace_dir / f'rank{rank:04d}_msprof.csv'
                         bench_msprof(measured_forward, kernel_names='mega_moe_impl',
                                      num_warmups=10, num_tests=30, backend='fast',
-                                     barrier_comm_profiling=True, sample_csv=sample)
+                                     barrier_comm_profiling=True, sample_csv=sample,
+                                     sample_end_kernel='mega_moe_cleanup_impl')
                         (trace_dir / f'rank{rank:04d}_clock_samples.json').write_text(json.dumps(
                             dict(clock_align=bool(clock_align), timer=int(timer is not None), warmups=10,
                                  measured=30, samples=measured_clocks[-30:]), indent=2) + '\n')

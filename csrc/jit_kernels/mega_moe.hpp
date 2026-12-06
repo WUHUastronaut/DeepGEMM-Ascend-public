@@ -60,15 +60,26 @@ static void __instantiate() {{
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync));
+    const auto cleanup_code = std::format(R"(
+#define DEEP_GEMM_COMBINE_URMA 0
+#include <deep_gemm/mega_moe.hpp>
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_cleanup_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}>);
+}}
+)", config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
+        config.num_topk, config.hidden, config.intermediate_hidden, workspace.num_max_progress_blocks,
+        static_cast<uint32_t>(config.pod_union_sync));
     deep_jit::ascend::CompilerOptions options;
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
     if (args.urma_channels != nullptr)
         options.extra_bisheng_flags.emplace_back("-std=c++17");
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code, options);
+        jit->compile_without_load("mega_moe_cleanup", cleanup_code, options);
         return;
     }
     const auto kernel = jit->compile("mega_moe", code, options);
+    const auto cleanup_kernel = jit->compile("mega_moe_cleanup", cleanup_code, options);
 
     // 编译完成后排队时钟对齐，紧接融合 kernel。
     if (args.before_launch)
@@ -78,11 +89,13 @@ static void __instantiate() {{
         jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                     args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
                     args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, args.urma_channels, args.urma_rows);
-        return;
+    } else {
+        jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+                    args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
+                    args.sym_buffer, args.rms_weight, args.rms_eps, args.timer);
     }
-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
-                args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                args.sym_buffer, args.rms_weight, args.rms_eps, args.timer);
+    jit->launch(cleanup_kernel, {.stream = stream, .num_blocks = kNumAICores},
+                args.sym_buffer, args.num_tokens);
 }
 
 } // namespace deep_gemm

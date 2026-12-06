@@ -302,6 +302,7 @@ def bench_msprof(
         suppress_verbose_output: bool = True,
         backend: Literal['slow', 'fast', 'persistent'] = 'persistent',
         sample_csv: Path | None = None,
+        sample_end_kernel: str | None = None,
     ) -> KernelProfile | list[KernelProfile | None] | dict[str, KernelProfile]:
     """Profile kernel(s) with pipe utilization from a selected PMU backend.
 
@@ -333,6 +334,8 @@ def bench_msprof(
         raise ValueError('num_warmups must be non-negative and num_tests must be positive')
     if sample_csv is not None and (backend != 'fast' or not isinstance(kernel_names, str)):
         raise ValueError('sample_csv requires the fast backend and one kernel name')
+    if sample_end_kernel is not None and (sample_csv is None or backend != 'fast'):
+        raise ValueError('sample_end_kernel requires fast profiling with sample_csv')
     barrier_comm_profiling &= int(os.environ.get('EP_DISABLE_BARRIER_PROFILING', 0)) == 0
 
     import torch
@@ -399,7 +402,7 @@ def bench_msprof(
 
             prof_path = Path(prof.prof_if.prof_path)
             if backend == 'fast':
-                profiles = _parse_ffts_profile(prof_path, sample_csv, kernel_names, num_tests)
+                profiles = _parse_ffts_profile(prof_path, sample_csv, kernel_names, num_tests, sample_end_kernel)
                 if sample_csv is not None:
                     _archive_msprof_json(prof_path, sample_csv.with_suffix(''))
             else:
@@ -429,11 +432,25 @@ def _archive_msprof_json(prof_path: Path, destination: Path):
         shutil.copy2(path, target)
 
 
-def _parse_ffts_profile(prof_path: Path, sample_csv=None, kernel_query=None, num_tests=None) -> dict[str, KernelProfile]:
+def _pair_sample_ends(starts, ends, task_to_stream):
+    """Pair sequential same-stream tasks, including the gap in the reported span."""
+    ends = sorted(ends, key=lambda p: p.start_ns)
+    if len(ends) != len(starts):
+        raise RuntimeError(f'Expected {len(starts)} end-kernel samples, got {len(ends)}')
+    for i, (start, end) in enumerate(zip(starts, ends)):
+        if (task_to_stream[start.task_id] != task_to_stream[end.task_id]
+                or end.start_ns < start.end_ns or end.end_ns <= end.start_ns
+                or (i + 1 < len(starts) and end.end_ns > starts[i + 1].start_ns)):
+            raise RuntimeError(f'Invalid paired kernel ordering: {start.task_id}, {end.task_id}')
+    return ends
+
+
+def _parse_ffts_profile(prof_path: Path, sample_csv=None, kernel_query=None, num_tests=None, sample_end_kernel=None) -> dict[str, KernelProfile]:
     """Parse ffts_profile.data and correlate with kernel names.
 
     Returns {kernel_name: KernelProfile} with averaged metrics across iterations.
     """
+    # Optional paired samples retain main duration and also include deferred cleanup.
     # Build name lookup from hash_dic + task_track
     hash_to_name: dict[int, str] = {}
     for f in prof_path.rglob('*hash_dic.slice_*'):
@@ -446,12 +463,14 @@ def _parse_ffts_profile(prof_path: Path, sample_csv=None, kernel_query=None, num
                 hash_to_name[value] = name
 
     task_to_name: dict[int, str] = {}
+    task_to_stream = {}
     for f in prof_path.rglob('*task_track.slice_*'):
         if f.name.endswith('.done'):
             continue
         tasks, _tail = _decode_available(f.read_bytes(), _TaskRecord)
         for task in tasks:
             if task.name_hash != 0:
+                task_to_stream[task.task_id] = task.stream_id
                 task_to_name[task.task_id] = hash_to_name.get(
                     task.name_hash, f'<unknown {task.name_hash}>')
 
@@ -459,6 +478,7 @@ def _parse_ffts_profile(prof_path: Path, sample_csv=None, kernel_query=None, num
     # Mix kernels produce AIC and AIV records for the same task ID.
     kernels: dict[str, _KernelSamples] = defaultdict(_KernelSamples)
     timed_tasks = {}
+    end_tasks = {}
     for f in prof_path.rglob('ffts_profile*'):
         if f.name.endswith('.done') or f.stat().st_size == 0:
             continue
@@ -471,6 +491,10 @@ def _parse_ffts_profile(prof_path: Path, sample_csv=None, kernel_query=None, num
                 if pmu.task_id in timed_tasks or pmu.end_ns <= pmu.start_ns:
                     raise RuntimeError(f'Invalid main PMU duration for task {pmu.task_id}')
                 timed_tasks[pmu.task_id] = pmu
+            if sample_end_kernel is not None and sample_end_kernel in name and pmu.is_main:
+                if pmu.task_id in end_tasks or pmu.end_ns <= pmu.start_ns:
+                    raise RuntimeError(f'Invalid end-kernel PMU duration for task {pmu.task_id}')
+                end_tasks[pmu.task_id] = pmu
             sample = pmu.to_pipe_sample()
             if pmu.is_aiv:
                 kernels[name].aiv.append(sample)
@@ -480,12 +504,24 @@ def _parse_ffts_profile(prof_path: Path, sample_csv=None, kernel_query=None, num
     if sample_csv is not None:
         if len(timed_tasks) != num_tests:
             raise RuntimeError(f'{kernel_query}: expected {num_tests} measured launches, got {len(timed_tasks)}')
+        ordered = sorted(timed_tasks.values(), key=lambda p: p.start_ns)
+        tails = (_pair_sample_ends(ordered, end_tasks.values(), task_to_stream)
+                 if sample_end_kernel is not None else [None] * len(ordered))
         sample_csv.parent.mkdir(parents=True, exist_ok=True)
         with sample_csv.open('w', newline='') as out:
             writer = csv.writer(out)
-            writer.writerow(('iteration', 'task_id', 'start_ns', 'end_ns', 'duration_us'))
-            for step, pmu in enumerate(sorted(timed_tasks.values(), key=lambda p: p.start_ns), 1):
-                writer.writerow((step, pmu.task_id, pmu.start_ns, pmu.end_ns, pmu.dur_ns / 1000))
+            header = ['iteration', 'task_id', 'start_ns', 'end_ns', 'duration_us']
+            if sample_end_kernel is not None:
+                header += ['cleanup_task_id', 'cleanup_start_ns', 'cleanup_end_ns',
+                           'cleanup_duration_us', 'span_duration_us']
+            writer.writerow(header)
+            for step, (pmu, tail) in enumerate(zip(ordered, tails), 1):
+                row = [step, pmu.task_id, pmu.start_ns, pmu.end_ns, pmu.dur_ns / 1000]
+                if tail is not None:
+                    row += [tail.task_id, tail.start_ns, tail.end_ns, tail.dur_ns / 1000,
+                            (tail.end_ns - pmu.start_ns) / 1000]
+                    kernels[task_to_name[tail.task_id]].durations_ns.append(tail.dur_ns)
+                writer.writerow(row)
                 kernels[task_to_name[pmu.task_id]].durations_ns.append(pmu.dur_ns)
     return _make_profiles(kernels)
 

@@ -103,8 +103,6 @@ constexpr PipeEvent<PIPE_V, PIPE_MTE2> kReduceInputsEmpty{5};
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kOutputRowEmpty{5};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kEarlyReduceReadsDone{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCommDone{3};
-// Both AIVs notify AIC when their local workspace reads have retired
-constexpr uint32_t kCleanupReadyID = 4;
 
 // CANN 9.2 forwards mode 12 but does not name write-through-share in its C API enum
 constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
@@ -396,20 +394,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     });
 
     timer.end(AIV_FINAL_REDUCE_POLL);
-    // Empty ranks also wait for peer writes before the next invocation reuses scratch
-    timer.start(AIV_FINAL_CROSS_RANK_WAIT);
-    for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
-        const auto ready_prefix_ptr = kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx);
-        comm::wait_until([&]() __aicore__ {
-            if (asc_load_dev(ready_prefix_ptr) == ~uint64_t{0})
-                return true;
-            comm::backoff();
-            return false;
-        }, [&]() __aicore__ {
-            comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx, asc_load_dev(ready_prefix_ptr), true);
-        });
-    }
-    timer.end(AIV_FINAL_CROSS_RANK_WAIT);
+    // The following cleanup kernel waits for all peer writes before reusing scratch.
+
 }
 
 // AIV0: FP4 weights -> FP8 NZ -> L1B
@@ -768,36 +754,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 timer.annotate(AIC_GMM1_ISSUE, gemm_trace, pool_block_idx);
         }
     }
+    // Retirement and control reset run after this entire mixed kernel completes.
     timer.start(AIC_END_SYNC);
     if constexpr (kHasSharedExperts)
         asc_sync_data_barrier(DSB_DDR);
-    // Performance ablation: clear controls without waiting for AIV readers or peer AICs.
-    // Correctness is intentionally not preserved.
-    asc_sync_inter_arrive(PIPE_MTE2, kPayloadRetiredID);
     timer.end(AIC_END_SYNC);
-    for (uint32_t stage_idx = 0; stage_idx < layout::kNumProgressStages; ++ stage_idx)
-        for (uint32_t counter_idx = core_idx; counter_idx < (num_shared_m_blocks + num_routed_m_blocks) * layout::kNumProgressShards; counter_idx += kNumAICores)
-            asc_store_dev(kWorkspace.progress.blocks.get_ptr(buffer, stage_idx * kWorkspace.num_max_progress_blocks * layout::kNumProgressShards + counter_idx), uint32_t{0});
-    asc_store_dev(kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx), uint32_t{0});
-    asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), uint8_t{0});
-    for (uint32_t peer_idx = core_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAICores)
-        asc_store_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});
-    if (core_idx == 0) {
-        asc_store_dev(routed_m_block_count_ptr, uint32_t{0});
-        if constexpr (kConfig.pod_union_phases)
-            asc_store_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer), uint32_t{0});
-        if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV3)
-            asc_store_dev(kWorkspace.pod_phase0_drained.get_ptr(buffer), uint32_t{0});
-        if constexpr (kConfig.pod_union_fixed_m)
-            asc_store_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer), uint32_t{0});
-        const uint64_t epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
-        const auto retired = kWorkspace.retired.get_ptr(buffer);
-        // Publish the epoch after recording the preceding metadata extent.
-        asc_store_dev(&retired->num_experts, uint64_t{kConfig.num_experts});
-        asc_store_dev(&retired->metadata_end, kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t));
-        asc_store_dev(&retired->epoch, epoch);
-    }
-    asc_sync_data_barrier(DSB_DDR);
 }
 
 #if DEEP_GEMM_COMBINE_URMA
@@ -1626,7 +1587,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     const uint32_t rank_idx = sym_buffer.rank_idx;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
-    // AIC clears controls while AIV finishes vector computation and output stores.
+    // AIC issues GEMMs; a following kernel retires and clears shared controls.
     if ASCEND_IS_AIC {
         PipelineTimer<kTimer> timer(timer_data, 3 * core_idx);
         timer.start(KERNEL_TIMING_IDX);
@@ -1715,16 +1676,69 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 #endif
                                                            );
     }
-    // Handoff read retirement without waiting for the final output stores.
-    asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
-
-    // Drain this AIV's output stores independently of AIC cleanup.
+    // Drain output stores before the following cleanup kernel can reset controls.
     timer.start(AIV_OUTPUT_SYNC);
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
     timer.end(AIV_OUTPUT_SYNC);
     timer.end(KERNEL_TIMING_IDX);
     timer.flush();
+}
+
+// Experiment: retire remote writes and reset controls only after the mixed kernel.
+// Same-stream launch ordering replaces the removed AIC/AIV cleanup rendezvous.
+template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
+          uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
+          uint32_t kNumMaxProgressBlocks, uint32_t kPodUnionSync>
+__global__ __mix__(1, 0) void mega_moe_cleanup_impl(layout::SymBuffer sym_buffer, uint32_t num_tokens) {
+    static constexpr layout::Workspace kWorkspace{
+        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
+         static_cast<layout::PodUnionSync>(kPodUnionSync)}, kNumMaxProgressBlocks};
+    constexpr auto& kConfig = kWorkspace.config;
+    asc_init();
+    const uint32_t core_idx = static_cast<uint32_t>(block_idx);
+    const uint32_t rank_idx = sym_buffer.rank_idx;
+    const auto buffer = __builtin_bit_cast(__gm__ uint8_t*, static_cast<uint64_t>(sym_buffer.base));
+    const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
+    const uint32_t num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+    const uint32_t num_shared_m_blocks = kNumSharedExperts > 0 ? ceil_div(num_tokens, BLOCK_M) : 0;
+    for (uint32_t peer_idx = core_idx; peer_idx < kNumRanks; peer_idx += kNumAICores) {
+        const auto ready = kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx);
+        comm::wait_until([&]() __aicore__ {
+            if (asc_load_dev(ready) == ~uint64_t{0})
+                return true;
+            comm::backoff();
+            return false;
+        }, [&]() __aicore__ {
+            comm::print_peer_timeout(rank_idx, core_idx, peer_idx, asc_load_dev(ready), true);
+        });
+    }
+    // All local readers and all remote writers are retired before any reset.
+    asc_sync_inter_arrive(PIPE_MTE2, kPayloadRetiredID);
+    asc_sync_inter_wait(PIPE_S, kPayloadRetiredID);
+    for (uint32_t stage_idx = 0; stage_idx < layout::kNumProgressStages; ++ stage_idx)
+        for (uint32_t counter_idx = core_idx; counter_idx < (num_shared_m_blocks + num_routed_m_blocks) * layout::kNumProgressShards; counter_idx += kNumAICores)
+            asc_store_dev(kWorkspace.progress.blocks.get_ptr(buffer, stage_idx * kWorkspace.num_max_progress_blocks * layout::kNumProgressShards + counter_idx), uint32_t{0});
+    asc_store_dev(kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx), uint32_t{0});
+    asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), uint8_t{0});
+    for (uint32_t peer_idx = core_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAICores)
+        asc_store_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});
+    if (core_idx == 0) {
+        asc_store_dev(routed_m_block_count_ptr, uint32_t{0});
+        if constexpr (kConfig.pod_union_phases)
+            asc_store_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer), uint32_t{0});
+        if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV3)
+            asc_store_dev(kWorkspace.pod_phase0_drained.get_ptr(buffer), uint32_t{0});
+        if constexpr (kConfig.pod_union_fixed_m)
+            asc_store_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer), uint32_t{0});
+        const uint64_t epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
+        const auto retired = kWorkspace.retired.get_ptr(buffer);
+        // Publish the epoch after recording the preceding metadata extent.
+        asc_store_dev(&retired->num_experts, uint64_t{kConfig.num_experts});
+        asc_store_dev(&retired->metadata_end, kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t));
+        asc_store_dev(&retired->epoch, epoch);
+    }
+    asc_sync_data_barrier(DSB_DDR);
 }
 
 } // namespace deep_gemm::mega_moe
