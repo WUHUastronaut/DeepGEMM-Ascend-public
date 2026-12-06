@@ -157,26 +157,73 @@ __simd_callee__ inline void load_as_float(vector_float& value, __ubuf__ rmsnorm_
     }
 }
 
-// Vectorized 256B-per-vector prefill of 64-bit data_as_flag patterns across UB push buffers
-template <uint32_t kNumBytes>
+// Prefill only the 32B data_as_flag trailers across all chunks of UB push stages
+template <uint32_t kNumStages, uint32_t kNumChunks, uint32_t kChunkWords, uint32_t kPayloadWords, uint32_t kFlagWords>
 __simd_vf__ inline void vf_fill_combine_flag(__ubuf__ uint32_t* dst, uint32_t flag_lo, uint32_t flag_hi) {
-    static_assert(kNumBytes % (2 * sizeof(vector_uint32_t)) == 0);
-    constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
-    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
-    vector_uint32_t lo, hi, pat0, pat1;
+    static_assert(kFlagWords * sizeof(uint32_t) == 32 and kPayloadWords % kFlagWords == 0 and kChunkWords % kFlagWords == 0);
+    vector_uint32_t lo, hi, pat, unused_pat;
     asc_duplicate_scalar(lo, flag_lo);
     asc_duplicate_scalar(hi, flag_hi);
-    asc_intlv(pat0, pat1, lo, hi);
+    asc_intlv(pat, unused_pat, lo, hi);
+    uint32_t flag_words = kFlagWords;
+    const auto mask_flag = asc_update_mask_b32(flag_words);
+    for (uint32_t c = 0; c < kNumStages * kNumChunks; ++c)
+        asc_storealign(dst + c * kChunkWords + kPayloadWords, pat, mask_flag);
+}
 
-    auto out_ptr = dst;
-    for (uint32_t byte_idx = 0; byte_idx < kNumBytes; byte_idx += 2 * sizeof(vector_uint32_t)) {
-        asc_storealign_postupdate(out_ptr, pat0, kElemsPerVec, mask_b32);
-        asc_storealign_postupdate(out_ptr, pat1, kElemsPerVec, mask_b32);
+// Verify num_routes UB-gathered flag blocks against (flag_lo, flag_hi); status[r] == 0 iff all chunks match
+template <uint32_t kNumFlagWords, uint32_t kFlagSlotWords>
+__simd_vf__ inline void vf_check_combine_flags(
+    __ubuf__ uint32_t* flags, __ubuf__ uint32_t* status, uint32_t num_routes,
+    uint32_t flag_lo, uint32_t flag_hi) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    static_assert(kNumFlagWords > 0 and kFlagSlotWords % kElemsPerVec == 0 and kNumFlagWords <= kFlagSlotWords);
+    const auto mask_all = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t lo, hi, pat, unused_pat, zero;
+    asc_duplicate_scalar(lo, flag_lo);
+    asc_duplicate_scalar(hi, flag_hi);
+    asc_intlv(pat, unused_pat, lo, hi);
+    asc_duplicate_scalar(zero, 0u);
+
+    constexpr uint32_t kFullEnd = (kNumFlagWords / kElemsPerVec) * kElemsPerVec;
+    constexpr uint32_t kTailWords = kNumFlagWords - kFullEnd;
+    for (uint32_t r = 0; r < num_routes; ++r) {
+        auto ptr = flags + r * kFlagSlotWords;
+        vector_uint32_t acc;
+        if constexpr (kFullEnd > 0) {
+            vector_uint32_t v;
+            asc_loadalign(v, ptr);
+            asc_xor(acc, v, pat, mask_all);
+            for (uint32_t w = kElemsPerVec; w < kFullEnd; w += kElemsPerVec) {
+                vector_uint32_t diff;
+                asc_loadalign(v, ptr + w);
+                asc_xor(diff, v, pat, mask_all);
+                asc_or(acc, acc, diff, mask_all);
+            }
+            if constexpr (kTailWords > 0) {
+                uint32_t tail = kTailWords;
+                const auto mask_tail = asc_update_mask_b32(tail);
+                vector_uint32_t diff;
+                asc_loadalign(v, ptr + kFullEnd);
+                asc_xor(diff, v, pat, mask_tail);
+                asc_select(diff, diff, zero, mask_tail);
+                asc_or(acc, acc, diff, mask_all);
+            }
+            asc_reduce_max(acc, acc, mask_all);
+        } else {
+            uint32_t tail = kTailWords;
+            const auto mask_tail = asc_update_mask_b32(tail);
+            vector_uint32_t v;
+            asc_loadalign(v, ptr);
+            asc_xor(acc, v, pat, mask_tail);
+            asc_reduce_max(acc, acc, mask_tail);
+        }
+        asc_storealign_1st(status + r, acc);
     }
 }
 
 // Combine BF16 inputs in their fixed route order; input stride is num_channels (multiple of 64)
-template <bool kRMSNorm, uint32_t kFixedInputs = 0, typename rmsnorm_type>
+template <bool kRMSNorm, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
                                           uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
@@ -199,24 +246,10 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
     for (uint32_t channel_idx = 0; channel_idx < full_vec_end; channel_idx += kNumChannelsPerVector) {
         vector_float sum0, sum1;
         auto input_ptr = inputs + channel_idx;
-        if constexpr (kFixedInputs > 0) {
-            vector_bfloat16_t first_val;
-            asc_loadalign_postupdate(first_val, input_ptr, num_channels);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0), reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first_val);
-            #pragma unroll
-            for (uint32_t input_idx = 1; input_idx < kFixedInputs; ++input_idx) {
-                vector_bfloat16_t value;
-                vector_float value0, value1;
-                asc_loadalign_postupdate(value, input_ptr, num_channels);
-                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
-                asc_add(sum0, sum0, value0, mask_b32);
-                asc_add(sum1, sum1, value1, mask_b32);
-            }
-        } else if (num_inputs == 0) {
+        if (num_inputs == 0) {
             asc_duplicate_scalar(sum0, 0.0f);
             asc_duplicate_scalar(sum1, 0.0f);
         } else {
-            // Initialize accumulators directly from input 0 without Duplicate(0) + first Add
             vector_bfloat16_t first_val;
             asc_loadalign_postupdate(first_val, input_ptr, num_channels);
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0), reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first_val);
@@ -261,21 +294,7 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
     if (full_vec_end < num_channels) {
         vector_float sum0;
         auto input_ptr = inputs + full_vec_end;
-        if constexpr (kFixedInputs > 0) {
-            vector_bfloat16_t first_val;
-            asc_loadalign_unpack(first_val, input_ptr);
-            asc_bfloat162float(sum0, first_val, mask_b16, ASC_POSITION_EVEN);
-            input_ptr += num_channels;
-            #pragma unroll
-            for (uint32_t input_idx = 1; input_idx < kFixedInputs; ++input_idx) {
-                vector_bfloat16_t value;
-                vector_float value0;
-                asc_loadalign_unpack(value, input_ptr);
-                asc_bfloat162float(value0, value, mask_b16, ASC_POSITION_EVEN);
-                asc_add(sum0, sum0, value0, mask_b32);
-                input_ptr += num_channels;
-            }
-        } else if (num_inputs == 0) {
+        if (num_inputs == 0) {
             asc_duplicate_scalar(sum0, 0.0f);
         } else {
             vector_bfloat16_t first_val;

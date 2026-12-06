@@ -15,34 +15,73 @@ using deep_gemm::copy_gm_to_ub;
 using deep_gemm::kNumAICores;
 using deep_gemm::ub_ptr;
 
-static inline uint32_t asc_ffs(uint64_t x) {
-    return static_cast<uint32_t>(__builtin_ctzll(x));
+// Mirror device-side flag-only fill, 2D MTE2 flag-gather, and SIMD vf_check_combine_flags
+template <uint32_t kNumStages, uint32_t kNumChunks, uint32_t kChunkWords, uint32_t kPayloadWords, uint32_t kFlagWords>
+static void sim_vf_fill_combine_flag(uint32_t* dst, uint32_t flag_lo, uint32_t flag_hi) {
+    static_assert(kFlagWords * sizeof(uint32_t) == 32 and kPayloadWords % kFlagWords == 0 and kChunkWords % kFlagWords == 0);
+    for (uint32_t c = 0; c < kNumStages * kNumChunks; ++c) {
+        uint32_t* p = dst + c * kChunkWords + kPayloadWords;
+        for (uint32_t w = 0; w < kFlagWords; w += 2) {
+            p[w] = flag_lo;
+            p[w + 1] = flag_hi;
+        }
+    }
 }
 
-// Mirror device-side is_combine_row_ready / pack / load helpers against layout::Workspace
-template <uint32_t kNumFlagChunks>
-static bool check_combine_row_ready(const uint8_t* route_row, uint64_t& ready_mask, uint64_t expected_flag) {
-    static_assert(kNumFlagChunks > 0 and kNumFlagChunks <= 64);
-    constexpr uint64_t kAllChunksMask = kNumFlagChunks == 64 ? ~uint64_t{0} : ((uint64_t{1} << kNumFlagChunks) - 1ull);
-    constexpr uint64_t kTailBit = uint64_t{1} << (kNumFlagChunks - 1);
-    constexpr uint32_t kTailFlagOffset = (kNumFlagChunks - 1) * layout::kCombineFlagChunkBytes + layout::kCombineFlagPayloadBytes;
-    if ((ready_mask & kTailBit) == 0) {
-        auto tail_flag = reinterpret_cast<const uint64_t*>(route_row + kTailFlagOffset);
-        if (asc_load_dev(tail_flag + 3) != expected_flag or asc_load_dev(tail_flag) != expected_flag)
-            return false;
-        ready_mask |= kTailBit;
+template <uint32_t kNumFlagWords, uint32_t kFlagSlotWords>
+static void sim_vf_check_combine_flags(const uint32_t* flags, uint32_t* status, uint32_t num_routes,
+                                       uint32_t flag_lo, uint32_t flag_hi) {
+    constexpr uint32_t kElemsPerVec = 64;
+    static_assert(kNumFlagWords > 0 and kFlagSlotWords % kElemsPerVec == 0 and kNumFlagWords <= kFlagSlotWords);
+    constexpr uint32_t kFullEnd = (kNumFlagWords / kElemsPerVec) * kElemsPerVec;
+    constexpr uint32_t kTailWords = kNumFlagWords - kFullEnd;
+    for (uint32_t r = 0; r < num_routes; ++r) {
+        const uint32_t* ptr = flags + r * kFlagSlotWords;
+        std::array<uint32_t, kElemsPerVec> acc{};
+        if constexpr (kFullEnd > 0) {
+            for (uint32_t lane = 0; lane < kElemsPerVec; ++lane)
+                acc[lane] = ptr[lane] ^ ((lane & 1u) ? flag_hi : flag_lo);
+            for (uint32_t w = kElemsPerVec; w < kFullEnd; w += kElemsPerVec)
+                for (uint32_t lane = 0; lane < kElemsPerVec; ++lane)
+                    acc[lane] |= ptr[w + lane] ^ ((lane & 1u) ? flag_hi : flag_lo);
+            if constexpr (kTailWords > 0)
+                for (uint32_t lane = 0; lane < kTailWords; ++lane)
+                    acc[lane] |= ptr[kFullEnd + lane] ^ ((lane & 1u) ? flag_hi : flag_lo);
+            uint32_t m = 0;
+            for (uint32_t lane = 0; lane < kElemsPerVec; ++lane)
+                m = std::max(m, acc[lane]);
+            status[r] = m;
+        } else {
+            uint32_t m = 0;
+            for (uint32_t lane = 0; lane < kTailWords; ++lane)
+                m = std::max(m, ptr[lane] ^ ((lane & 1u) ? flag_hi : flag_lo));
+            status[r] = m;
+        }
     }
-    uint64_t missing = kAllChunksMask & ~ready_mask;
-    while (missing != 0) {
-        const uint32_t chunk_idx = asc_ffs(missing);
-        auto flag_ptr = reinterpret_cast<const uint64_t*>(route_row + (chunk_idx << 9) + layout::kCombineFlagPayloadBytes);
-        if (asc_load_dev(flag_ptr + 3) != expected_flag or asc_load_dev(flag_ptr) != expected_flag)
-            return false;
-        const uint64_t bit = uint64_t{1} << chunk_idx;
-        ready_mask |= bit;
-        missing &= ~bit;
-    }
-    return true;
+}
+
+template <const auto& kWorkspace>
+static bool check_combine_row_ready_simd(uint8_t* route_row, uint64_t expected_flag) {
+    constexpr auto& kConfig = kWorkspace.config;
+    constexpr uint32_t kNumFlagChunks = kConfig.get_num_combine_chunks();
+    constexpr uint32_t kNumFlagWords = kNumFlagChunks * (layout::kCombineFlagBytes / sizeof(uint32_t));
+    constexpr uint32_t kFlagSlotBytes = ((kNumFlagChunks * layout::kCombineFlagBytes + 255u) / 256u) * 256u;
+    constexpr uint32_t kFlagSlotWords = kFlagSlotBytes / sizeof(uint32_t);
+    constexpr uint32_t kTailLastWordOff =
+        (kNumFlagChunks - 1) * layout::kCombineFlagChunkBytes + layout::kCombineFlagPayloadBytes + layout::kCombineFlagBytes - sizeof(uint64_t);
+    if (asc_load_dev(reinterpret_cast<const uint64_t*>(route_row + kTailLastWordOff)) != expected_flag)
+        return false;
+    alignas(256) std::array<uint32_t, kFlagSlotWords> ub_flags{};
+    ub_flags.fill(0xdeadbeefu);  // Poison padding lanes to verify tail mask ignores them
+    copy_gm_to_ub(ub_ptr<uint8_t>(kNumFlagChunks, layout::kCombineFlagBytes, reinterpret_cast<uintptr_t>(ub_flags.data())),
+                  route_row + layout::kCombineFlagPayloadBytes,
+                  kNumFlagChunks, layout::kCombineFlagBytes,
+                  layout::kCombineFlagChunkBytes, layout::kCombineFlagBytes);
+    uint32_t status = 1;
+    sim_vf_check_combine_flags<kNumFlagWords, kFlagSlotWords>(
+        ub_flags.data(), &status, 1,
+        static_cast<uint32_t>(expected_flag), static_cast<uint32_t>(expected_flag >> 32));
+    return status == 0;
 }
 
 template <const auto& kWorkspace>
@@ -164,10 +203,12 @@ static void test_pack_poll_and_unpack() {
     for (uint32_t i = 0; i < kConfig.hidden; ++i)
         src_row[i] = static_cast<uint16_t>((i * 257u + 0x1357u) & 0xffffu);
 
-    // Prefill UB staging slot with expected_flag, then strided-pack multiple rows without re-filling flags
+    // Prefill ONLY the 32B flag trailers in UB staging slot, then strided-pack rows without re-filling flags
     alignas(512) std::array<uint8_t, kRowBytes> ub_stage{};
-    for (size_t off = 0; off < kRowBytes; off += sizeof(uint64_t))
-        std::memcpy(ub_stage.data() + off, &expected_flag, sizeof(uint64_t));
+    ub_stage.fill(0xAA);
+    sim_vf_fill_combine_flag<1, kChunks, layout::kCombineFlagChunkBytes / 4, layout::kCombineFlagPayloadBytes / 4, layout::kCombineFlagBytes / 4>(
+        reinterpret_cast<uint32_t*>(ub_stage.data()),
+        static_cast<uint32_t>(expected_flag), static_cast<uint32_t>(expected_flag >> 32));
 
     pack_row_to_ub<kWorkspace>(ub_stage.data(), src_row.data());
     for (uint32_t c = 0; c < kChunks; ++c) {
@@ -182,35 +223,36 @@ static void test_pack_poll_and_unpack() {
     for (size_t off = 0; off < kRowBytes; off += sizeof(uint64_t))
         std::memcpy(gm_row.data() + off, &stale_flag, sizeof(uint64_t));
 
-    uint64_t ready_mask = 0;
-    assert(!check_combine_row_ready<kChunks>(gm_row.data(), ready_mask, expected_flag));
-    assert(ready_mask == 0);
+    assert(!check_combine_row_ready_simd<kWorkspace>(gm_row.data(), expected_flag));
 
-    // Partial tail beat arrival (first 8B arrived, last 8B still stale) must not mark tail ready
+    // Partial tail beat arrival (first 8B arrived, last 8B still stale) must not pass tail filter
     const size_t tail_off = (kChunks - 1) * layout::kCombineFlagChunkBytes;
     std::memcpy(gm_row.data() + tail_off, ub_stage.data() + tail_off, layout::kCombineFlagPayloadBytes + 8);
-    assert(!check_combine_row_ready<kChunks>(gm_row.data(), ready_mask, expected_flag));
-    assert(ready_mask == 0);
+    assert(!check_combine_row_ready_simd<kWorkspace>(gm_row.data(), expected_flag));
 
     // Complete tail 512B chunk first (out-of-order network arrival); row still blocked by earlier chunks
     std::memcpy(gm_row.data() + tail_off, ub_stage.data() + tail_off, layout::kCombineFlagChunkBytes);
-    assert(!check_combine_row_ready<kChunks>(gm_row.data(), ready_mask, expected_flag));
-    assert(ready_mask == (uint64_t{1} << (kChunks - 1)));
+    if constexpr (kChunks > 1)
+        assert(!check_combine_row_ready_simd<kWorkspace>(gm_row.data(), expected_flag));
 
-    // Deliver even chunks, then odd chunks except chunk 3, then chunk 3 last
+    // Deliver even chunks, then odd chunks except chunk 1 (if exists), then missing chunk last
     for (uint32_t c = 0; c + 1 < kChunks; c += 2)
         std::memcpy(gm_row.data() + c * 512, ub_stage.data() + c * 512, 512);
-    assert(!check_combine_row_ready<kChunks>(gm_row.data(), ready_mask, expected_flag));
+    if constexpr (kChunks > 2)
+        assert(!check_combine_row_ready_simd<kWorkspace>(gm_row.data(), expected_flag));
 
     for (uint32_t c = 1; c + 1 < kChunks; c += 2) {
-        if (c != 3)
+        if (c != 1)
             std::memcpy(gm_row.data() + c * 512, ub_stage.data() + c * 512, 512);
     }
-    assert(!check_combine_row_ready<kChunks>(gm_row.data(), ready_mask, expected_flag));
-    assert((ready_mask & (uint64_t{1} << 3)) == 0);
-
-    std::memcpy(gm_row.data() + 3 * 512, ub_stage.data() + 3 * 512, 512);
-    assert(check_combine_row_ready<kChunks>(gm_row.data(), ready_mask, expected_flag));
+    if constexpr (kChunks > 2) {
+        assert(!check_combine_row_ready_simd<kWorkspace>(gm_row.data(), expected_flag));
+        // Partial beat inside chunk 1 (middle 8B still stale) must be rejected by full-32B SIMD check
+        std::memcpy(gm_row.data() + 1 * 512, ub_stage.data() + 1 * 512, layout::kCombineFlagPayloadBytes + 8);
+        assert(!check_combine_row_ready_simd<kWorkspace>(gm_row.data(), expected_flag));
+        std::memcpy(gm_row.data() + 1 * 512, ub_stage.data() + 1 * 512, 512);
+    }
+    assert(check_combine_row_ready_simd<kWorkspace>(gm_row.data(), expected_flag));
 
     // Full-row strided unpack (LL preload path)
     std::vector<uint16_t> unpacked_full(kConfig.hidden, 0);
@@ -280,9 +322,11 @@ static void test_urma_drain_state() {
 int main() {
     test_flag_and_workspace_layout();
 
+    static constexpr layout::Workspace ws_1024{{64, 384, 1, 128, 6, 1024, 1024}};
     static constexpr layout::Workspace ws_5120{{64, 384, 1, 128, 8, 5120, 2048}};
     static constexpr layout::Workspace ws_7168{{64, 256, 1, 128, 8, 7168, 2048}};
     static constexpr layout::Workspace ws_7680{{64, 256, 0, 128, 8, 7680, 2048}};
+    test_pack_poll_and_unpack<ws_1024>();
     test_pack_poll_and_unpack<ws_5120>();
     test_pack_poll_and_unpack<ws_7168>();
     test_pack_poll_and_unpack<ws_7680>();

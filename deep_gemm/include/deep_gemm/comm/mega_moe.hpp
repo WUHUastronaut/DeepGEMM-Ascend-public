@@ -154,7 +154,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     // Cover destination ranks and one expert per sending thread group, within the core budget.
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
     const uint32_t thread_idx = threadIdx.x;
-    const uint64_t next_epoch = kWorkspace.retired.get_ptr(buffer)->epoch + 1ull;
+    const auto previous = __builtin_bit_cast(layout::RetiredState,
+                                             asc_ldcg(reinterpret_cast<__gm__ ulong4*>(kWorkspace.retired.get_ptr(buffer))));
+    const uint64_t next_epoch = previous.epoch + 1ull;
     const uint32_t epoch_bank = static_cast<uint32_t>(next_epoch & 1u);
 
     if (core_idx < num_metadata_cores) {
@@ -175,8 +177,6 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         // Overlap peer retirement checks with local route staging.
         if (thread_idx < kNumThreadsPerWarp) {
             // Two-bank ping-pong allows 1-epoch cross-rank skew; layout changes still fence prior epoch.
-            const auto previous = __builtin_bit_cast(layout::RetiredState,
-                                                     asc_ldcg(reinterpret_cast<__gm__ ulong4*>(kWorkspace.retired.get_ptr(buffer))));
             const uint64_t current_metadata_end = kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t);
             const bool layout_unchanged = previous.epoch != 0 and
                 previous.num_experts == kConfig.num_experts and
