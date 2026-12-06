@@ -115,8 +115,11 @@ static void test_completion_windows() {
             assert(block >= phase0 || end <= phase0);
             assert(end - block <= layout::kNumCompletionMBlocks);
             assert(kConfig.get_combine_window_end<true>(end - 1, total, phase0) == end);
-            if (block + ring < total)
+            if (block + ring < total) {
                 assert(end <= block + ring);
+                // Final completion can move to cleanup: no in-flight AIC consumes it.
+                assert(end < total);
+            }
         }
     }
     assert(kConfig.get_combine_window_end<true>(26, 54, 27) == 27);
@@ -175,6 +178,8 @@ static void test_v4_original_block_sizes(uint32_t bs, bool skew) {
             const uint32_t window_end = sched::combine_window_end<kV4Workspace, true>(
                 gm.data(), block, expected.size(), 0);
             assert(window_end > block && window_end <= end);
+            if (block + kV4Workspace.config.get_num_ring_blocks() < expected.size())
+                assert(window_end < expected.size());
             assert((sched::combine_window_end<kV4Workspace, true>(
                 gm.data(), window_end - 1, expected.size(), 0) == window_end));
         }

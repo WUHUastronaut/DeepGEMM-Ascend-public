@@ -148,6 +148,7 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
 
 // True once all output chunks are issued; when kPreloadStages > 0, preloads ready routes across UB stages
 template <const auto& kWorkspace, bool kRMSNorm, bool kFinalCombine = false, uint32_t kPreloadStages = 0,
+          bool kSkipRouteReady = false,
           typename rmsnorm_type = bfloat16_t, typename slot_t = void, bool kTimer = false>
 __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                               uint32_t num_tokens, CombineReduceState<kWorkspace>& state,
@@ -213,6 +214,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             notify<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, reduce_stage_idx);
     };
     const auto is_route_ready = [&](uint32_t dst_metadata) __aicore__ {
+        // Latency experiment: consume routed inputs without waiting for peer completion.
+        if constexpr (kSkipRouteReady)
+            return true;
         const uint32_t dst_rank_idx = dst_metadata >> 24, dst_m_block_idx = dst_metadata & 0x00ffffffu;
         auto& ready_prefix = state.combine_ready_prefix[dst_rank_idx];
         if (dst_m_block_idx >= ready_prefix)
@@ -372,7 +376,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     timer.start(AIV_FINAL_REDUCE_POLL);
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_rem = reduce.num_remaining_tokens;
-        const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages>(
+        const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages, kLowLatency>(
             buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, ~0u, slots);
         if (poll_epilogue() and reduce_done)
             return true;
@@ -811,6 +815,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
+    // Keep the baseline UB layout; completion publication now runs in cleanup.
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - (kLowLatency ? kDataBlockBytes : 0));
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
@@ -884,8 +889,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     for (uint32_t i = 0; i < ub_progress_delta.shape_n; ++ i)
         ub_progress_delta.ptr()[i] = i == 0;
-    if constexpr (kLowLatency)
-        ub_ready_sentinel.ptr()[0] = ~uint64_t{0};
     asc_sync_data_barrier(DSB_UB);
     copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
@@ -1334,9 +1337,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             push.m_idx_in_block = core_idx;
             ++ push.pool_block_idx;
 
-            // Enqueue completion publication after this batch's stores, including empty row owners
+            // Enqueue ring-reuse completion after batch stores, including empty owners.
+            // The final LL window has no subsequent reuse; cleanup retires that tail.
             if ((not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 2) and
                 (not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
+                (not kLowLatency or push.pool_block_idx < num_routed_m_blocks) and
                 push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
                     buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks)) {
 #if DEEP_GEMM_COMBINE_URMA
@@ -1436,7 +1441,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             return;
         close_sched_poll();
         TimerScope<kTimer> trace(timer, AIV1_SCHED_POLL);
-        drain_group();
+        // The final segment has no subsequent ring/traffic-group reuse to protect.
+        // Its remaining sends are submitted below and retired by cleanup.
+        if (v4_end != num_routed_m_blocks or (v4_mixed and v4_pass != 2))
+            drain_group();
         if (v4_mixed and v4_pass == 0) {
             pull.expert = v4_pull_begin;
             pull.pool_block_idx = v4_begin;
@@ -1521,7 +1529,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     if constexpr (kLowLatency) {
 #if DEEP_GEMM_COMBINE_URMA
         submit_urma();
-        retire_urma();
+        // Final CQ retirement runs in cleanup; WQE DMA must finish before UB reuse.
         wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
         uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head;
         if (lag_enabled)
@@ -1531,12 +1539,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
-        asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
-        asc_sync_inter_wait(PIPE_MTE3, kCombinePushRetiredID);
-        for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
-            copy_ub_to_gm(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.template get_ptr<uint32_t>(buffer, rank_idx),
-                                                 (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
-                          ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+        // Experiment: no cross-core send rendezvous or peer-ready publication before reduce.
+        // The following same-stream cleanup publishes completion after all payload stores retire.
     }
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         if (epi.phase != sched::BlockPhase::kDone)
@@ -1663,11 +1667,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         if constexpr (kLowLatency) {
             if constexpr (not kRMSNorm)
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
-            asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
         combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps, timer);
-        if constexpr (kLowLatency)
-            asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
         aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer
@@ -1689,8 +1690,12 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 // Same-stream launch ordering replaces the removed AIC/AIV cleanup rendezvous.
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
-          uint32_t kNumMaxProgressBlocks, uint32_t kPodUnionSync>
-__global__ __mix__(1, 0) void mega_moe_cleanup_impl(layout::SymBuffer sym_buffer, uint32_t num_tokens) {
+          uint32_t kNumMaxProgressBlocks, uint32_t kPodUnionSync, bool kLowLatency>
+__global__ __mix__(1, 0) void mega_moe_cleanup_impl(layout::SymBuffer sym_buffer, uint32_t num_tokens
+#if DEEP_GEMM_COMBINE_URMA
+                                                 , __gm__ void* urma_channels
+#endif
+                                                 ) {
     static constexpr layout::Workspace kWorkspace{
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
          static_cast<layout::PodUnionSync>(kPodUnionSync)}, kNumMaxProgressBlocks};
@@ -1702,6 +1707,25 @@ __global__ __mix__(1, 0) void mega_moe_cleanup_impl(layout::SymBuffer sym_buffer
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
     const uint32_t num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
     const uint32_t num_shared_m_blocks = kNumSharedExperts > 0 ? ceil_div(num_tokens, BLOCK_M) : 0;
+    if constexpr (kLowLatency) {
+#if DEEP_GEMM_COMBINE_URMA
+        // All send queues must drain before any core publishes rank completion.
+        urma::retire_committed<kNumRanks>(urma_channels, rank_idx, core_idx);
+        asc_sync_data_barrier(DSB_DDR);
+        asc_sync_inter_arrive(PIPE_MTE2, kCombinePushRetiredID);
+        asc_sync_inter_wait(PIPE_S, kCombinePushRetiredID);
+#endif
+        // Main-kernel completion drains every local sender before this kernel can run.
+        // Publish from cleanup so peer-ready traffic is outside the pre-reduce path.
+        for (uint32_t step_idx = core_idx; step_idx < kNumRanks; step_idx += kNumAICores) {
+            const uint32_t peer_idx = (rank_idx + step_idx) % kNumRanks;
+            const uint64_t offset = static_cast<uint64_t>(asc_load_dev(sym_buffer.offsets + peer_idx));
+            const auto local_ready = kWorkspace.combine_ready_prefix.get_ptr(buffer, rank_idx);
+            const auto remote_ready = __builtin_bit_cast(__gm__ uint64_t*, __builtin_bit_cast(uint64_t, local_ready) + offset);
+            asc_store_dev(remote_ready, ~uint64_t{0});
+        }
+        asc_sync_data_barrier(DSB_DDR);
+    }
     for (uint32_t peer_idx = core_idx; peer_idx < kNumRanks; peer_idx += kNumAICores) {
         const auto ready = kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx);
         comm::wait_until([&]() __aicore__ {

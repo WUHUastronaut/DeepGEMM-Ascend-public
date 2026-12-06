@@ -2,6 +2,7 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/combine_qp_layout.hpp>
+#include <deep_gemm/comm/mega_moe.hpp>
 #include <hcomm/hcomm.h>
 #include <utils/debug/asc_assert.h>
 
@@ -25,6 +26,44 @@ struct State {
     uint32_t completed;
     Peer peers[kNumRanks];
 };
+
+// Retire the committed tail after the main kernel, without its now-reused UB state.
+template <uint32_t kNumRanks>
+__aicore__ inline void retire_committed(__gm__ void* channels, uint32_t rank_idx, uint32_t core_idx) {
+    if constexpr (kNumRanks == 1)
+        return;
+    const auto lane = combine_lane(core_idx, rank_idx, kNumRanks);
+    const auto table = static_cast<__gm__ uint64_t*>(channels) +
+                       combine_lane_table_offset(lane, kNumAICores, kNumRanks);
+    const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + core_idx));
+    const auto sq = channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
+    const auto cq = channel->cqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfc;
+    const uint32_t target = static_cast<uint32_t>(asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(sq.headAddr)) >> 32);
+    uint32_t completed = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(cq.tailAddr));
+    // Match Jetty::poll, including SQ wrap and CQ owner bits; acknowledge every CQE.
+    mega_moe::comm::wait_until([&]() __aicore__ {
+        if (completed == target)
+            return true;
+        const uint32_t tail = completed;
+        const auto cqe = reinterpret_cast<__gm__ uint32_t*>(cq.scqVa +
+            static_cast<uint64_t>(tail & (cq.cqDepth - 1)) * cq.cqeSize);
+        const uint32_t header = asc_load_dev(cqe);
+        if (((header >> 2) & 1) == ((tail & cq.cqDepth) != 0)) {
+            mega_moe::comm::backoff();
+            return false;
+        }
+        assert((header >> 16) == 0);
+        const auto sq_tail_ptr = reinterpret_cast<__gm__ uint32_t*>(sq.tailAddr);
+        const uint32_t sq_tail = asc_load_dev(sq_tail_ptr);
+        const uint32_t completed_slot = asc_load_dev(cqe + 1) & (sq.sqDepth - 1);
+        const uint32_t completed_head = sq_tail + ((completed_slot - sq_tail) & (sq.sqDepth - 1)) + 1;
+        ++ completed;
+        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq.tailAddr), completed);
+        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq.dbVa), completed & 0x00ffffffu);
+        asc_store_dev(sq_tail_ptr, completed_head);
+        return completed == target;
+    }, [&]() __aicore__ { mega_moe::comm::print_local_timeout(rank_idx); });
+}
 
 template <uint32_t kNumRanks, uint32_t kNumWQEStages, uint32_t kNumWQEPerStage, const auto& kWQEDone>
 struct Jetty {
