@@ -101,7 +101,7 @@ constexpr PipeEvent<PIPE_V, PIPE_MTE3> kSentinelFillDone{3};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kSentinelLoaded{4};
 constexpr PipeEvent<PIPE_V, PIPE_S> kSentinelChecked{4};
 constexpr uint32_t kSentinelResetBytes = 1024;
-constexpr uint32_t kSentinelStatusBytes = sizeof(vector_uint16_t);
+constexpr uint32_t kSentinelStatusBytes = 256;
 constexpr uint32_t kSentinelUBBytes = kSentinelResetBytes + kSentinelStatusBytes;
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kReduceFull{5};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kReduceOutputFull{5};
@@ -298,7 +298,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 for (uint32_t routed = slot.pending & kRoutedMask; routed != 0; routed &= routed - 1u) {
                     const uint32_t i = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(routed)));
                     const auto row_ptr = combine_input + kConfig.get_combine_m_idx(i, slot.tok) * kConfig.hidden;
-                    const auto tail_ptr = reinterpret_cast<__gm__ const uint64_t*>(row_ptr + kConfig.hidden) - 1;
+                    const auto tail_ptr = reinterpret_cast<__gm__ uint64_t*>(row_ptr + kConfig.hidden) - 1;
                     if (asc_load_dev(tail_ptr) != layout::kCombineSentinelU64) {
                         const uint32_t dst_row = static_cast<uint32_t>(asc_popc(slot.valid & ((1u << i) - 1u)));
                         copy_gm_to_ub(ub_reduce_inputs[s].ptr() + dst_row * kConfig.hidden, row_ptr,
@@ -366,7 +366,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     all_routes_valid = false;
                 } else if constexpr (kLowLatency) {
                     const auto row_ptr = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden;
-                    const auto tail_ptr = reinterpret_cast<__gm__ const uint64_t*>(row_ptr + kConfig.hidden) - 1;
+                    const auto tail_ptr = reinterpret_cast<__gm__ uint64_t*>(row_ptr + kConfig.hidden) - 1;
                     if (asc_load_dev(tail_ptr) == layout::kCombineSentinelU64) {
                         state.blocking_rank_idx = dst_metadata >> 24;
                         state.token_idx = next_token_idx;
