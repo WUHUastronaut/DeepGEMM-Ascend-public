@@ -157,11 +157,30 @@ __simd_callee__ inline void load_as_float(vector_float& value, __ubuf__ rmsnorm_
     }
 }
 
-// Combine BF16 inputs in their fixed route order; input stride is num_channels
-template <bool kRMSNorm, typename rmsnorm_type>
+// Vectorized 256B-per-vector prefill of 64-bit data_as_flag patterns across UB push buffers
+template <uint32_t kNumBytes>
+__simd_vf__ inline void vf_fill_combine_flag(__ubuf__ uint32_t* dst, uint32_t flag_lo, uint32_t flag_hi) {
+    static_assert(kNumBytes % (2 * sizeof(vector_uint32_t)) == 0);
+    constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t lo, hi, pat0, pat1;
+    asc_duplicate_scalar(lo, flag_lo);
+    asc_duplicate_scalar(hi, flag_hi);
+    asc_intlv(pat0, pat1, lo, hi);
+
+    auto out_ptr = dst;
+    for (uint32_t byte_idx = 0; byte_idx < kNumBytes; byte_idx += 2 * sizeof(vector_uint32_t)) {
+        asc_storealign_postupdate(out_ptr, pat0, kElemsPerVec, mask_b32);
+        asc_storealign_postupdate(out_ptr, pat1, kElemsPerVec, mask_b32);
+    }
+}
+
+// Combine BF16 inputs in their fixed route order; input stride is num_channels (multiple of 64)
+template <bool kRMSNorm, uint32_t kFixedInputs = 0, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
                                           uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    constexpr uint32_t kHalfChannels = kNumChannelsPerVector / 2;
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero_bf16;
@@ -176,20 +195,39 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
             asc_loadalign(square_sum, row_square_sum);
     }
 
-    for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector) {
+    const uint32_t full_vec_end = num_channels & ~(kNumChannelsPerVector - 1u);
+    for (uint32_t channel_idx = 0; channel_idx < full_vec_end; channel_idx += kNumChannelsPerVector) {
         vector_float sum0, sum1;
-        asc_duplicate_scalar(sum0, 0.0f);
-        asc_duplicate_scalar(sum1, 0.0f);
         auto input_ptr = inputs + channel_idx;
-        for (uint32_t input_idx = 0; input_idx < num_inputs; ++ input_idx) {
-            vector_bfloat16_t value;
-            vector_float value0, value1;
-            asc_loadalign_postupdate(value, input_ptr, num_channels);
-
-            // Widen BF16 exactly with zero low bits
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
-            asc_add(sum0, sum0, value0, mask_b32);
-            asc_add(sum1, sum1, value1, mask_b32);
+        if constexpr (kFixedInputs > 0) {
+            vector_bfloat16_t first_val;
+            asc_loadalign_postupdate(first_val, input_ptr, num_channels);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0), reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first_val);
+            #pragma unroll
+            for (uint32_t input_idx = 1; input_idx < kFixedInputs; ++input_idx) {
+                vector_bfloat16_t value;
+                vector_float value0, value1;
+                asc_loadalign_postupdate(value, input_ptr, num_channels);
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+                asc_add(sum0, sum0, value0, mask_b32);
+                asc_add(sum1, sum1, value1, mask_b32);
+            }
+        } else if (num_inputs == 0) {
+            asc_duplicate_scalar(sum0, 0.0f);
+            asc_duplicate_scalar(sum1, 0.0f);
+        } else {
+            // Initialize accumulators directly from input 0 without Duplicate(0) + first Add
+            vector_bfloat16_t first_val;
+            asc_loadalign_postupdate(first_val, input_ptr, num_channels);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0), reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first_val);
+            for (uint32_t input_idx = 1; input_idx < num_inputs; ++input_idx) {
+                vector_bfloat16_t value;
+                vector_float value0, value1;
+                asc_loadalign_postupdate(value, input_ptr, num_channels);
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+                asc_add(sum0, sum0, value0, mask_b32);
+                asc_add(sum1, sum1, value1, mask_b32);
+            }
         }
 
         // Store output; RMS uses the rounded BF16 values
@@ -197,17 +235,17 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
             vector_bfloat16_t output0, output1;
             asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
             asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
-            output_ptr += kNumChannelsPerVector / 2;
+            output_ptr += kHalfChannels;
             asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
             asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
-            output_ptr += kNumChannelsPerVector / 2;
+            output_ptr += kHalfChannels;
             if constexpr (kRMSNorm) {
                 asc_bfloat162float(sum0, output0, mask_b16, ASC_POSITION_EVEN);
                 asc_bfloat162float(sum1, output1, mask_b16, ASC_POSITION_EVEN);
             }
         } else {
-            asc_storealign_postupdate(output_ptr, sum0, kNumChannelsPerVector / 2, mask_b32);
-            asc_storealign_postupdate(output_ptr, sum1, kNumChannelsPerVector / 2, mask_b32);
+            asc_storealign_postupdate(output_ptr, sum0, kHalfChannels, mask_b32);
+            asc_storealign_postupdate(output_ptr, sum1, kHalfChannels, mask_b32);
         }
 
         // Accumulate square sums in ascending 64-channel order
@@ -216,6 +254,55 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
             asc_add(square_sum, square_sum, sum0, mask_b32);
             asc_mul(sum1, sum1, sum1, mask_b32);
             asc_add(square_sum, square_sum, sum1, mask_b32);
+        }
+    }
+
+    // Handle optional 64-channel half-vector tail (e.g. 960 = 7 * 128 + 64 BF16 chunk)
+    if (full_vec_end < num_channels) {
+        vector_float sum0;
+        auto input_ptr = inputs + full_vec_end;
+        if constexpr (kFixedInputs > 0) {
+            vector_bfloat16_t first_val;
+            asc_loadalign_unpack(first_val, input_ptr);
+            asc_bfloat162float(sum0, first_val, mask_b16, ASC_POSITION_EVEN);
+            input_ptr += num_channels;
+            #pragma unroll
+            for (uint32_t input_idx = 1; input_idx < kFixedInputs; ++input_idx) {
+                vector_bfloat16_t value;
+                vector_float value0;
+                asc_loadalign_unpack(value, input_ptr);
+                asc_bfloat162float(value0, value, mask_b16, ASC_POSITION_EVEN);
+                asc_add(sum0, sum0, value0, mask_b32);
+                input_ptr += num_channels;
+            }
+        } else if (num_inputs == 0) {
+            asc_duplicate_scalar(sum0, 0.0f);
+        } else {
+            vector_bfloat16_t first_val;
+            asc_loadalign_unpack(first_val, input_ptr);
+            asc_bfloat162float(sum0, first_val, mask_b16, ASC_POSITION_EVEN);
+            input_ptr += num_channels;
+            for (uint32_t input_idx = 1; input_idx < num_inputs; ++input_idx) {
+                vector_bfloat16_t value;
+                vector_float value0;
+                asc_loadalign_unpack(value, input_ptr);
+                asc_bfloat162float(value0, value, mask_b16, ASC_POSITION_EVEN);
+                asc_add(sum0, sum0, value0, mask_b32);
+                input_ptr += num_channels;
+            }
+        }
+        if constexpr (std::is_same_v<rmsnorm_type, bfloat16_t>) {
+            vector_bfloat16_t output0;
+            asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
+            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
+            if constexpr (kRMSNorm)
+                asc_bfloat162float(sum0, output0, mask_b16, ASC_POSITION_EVEN);
+        } else {
+            asc_storealign(output_ptr, sum0, mask_b32);
+        }
+        if constexpr (kRMSNorm) {
+            asc_mul(sum0, sum0, sum0, mask_b32);
+            asc_add(square_sum, square_sum, sum0, mask_b32);
         }
     }
     if constexpr (kRMSNorm)

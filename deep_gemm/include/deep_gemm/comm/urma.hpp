@@ -26,6 +26,41 @@ struct State {
     Peer peers[kNumRanks];
 };
 
+// Register-resident CQ drain state so AIV1 can release UB to combine_reduce before retiring URMA CQEs
+struct DrainState {
+    uint64_t cq = 0, cq_tail = 0, cq_doorbell = 0, sq_tail = 0;
+    uint32_t sq_depth = 0, cq_depth = 0, cqe_bytes = 0;
+    uint32_t completions = 0, completed = 0;
+
+    template <uint32_t kNumRanks>
+    __aicore__ static DrainState capture(__ubuf__ const State<kNumRanks>* state) {
+        return {state->cq, state->cq_tail, state->cq_doorbell, state->sq_tail,
+                state->sq_depth, state->cq_depth, state->cqe_bytes,
+                state->completions, state->completed};
+    }
+
+    __aicore__ bool poll_one() {
+        if (completed == completions)
+            return true;
+        const uint32_t tail = completed;
+        const auto cqe = reinterpret_cast<__gm__ uint32_t*>(
+            cq + static_cast<uint64_t>(tail & (cq_depth - 1)) * cqe_bytes);
+        const uint32_t header = asc_load_dev(cqe);
+        if (((header >> 2) & 1) == ((tail & cq_depth) != 0))
+            return false;
+        assert((header >> 16) == 0);
+        const auto sq_tail_ptr = reinterpret_cast<__gm__ uint32_t*>(sq_tail);
+        const uint32_t cur_sq_tail = asc_load_dev(sq_tail_ptr);
+        const uint32_t completed_slot = asc_load_dev(cqe + 1) & (sq_depth - 1);
+        const uint32_t completed_head = cur_sq_tail + ((completed_slot - cur_sq_tail) & (sq_depth - 1)) + 1;
+        ++completed;
+        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_tail), completed);
+        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_doorbell), completed & 0x00ffffffu);
+        asc_store_dev(sq_tail_ptr, completed_head);
+        return completed == completions;
+    }
+};
+
 template <uint32_t kNumRanks, uint32_t kNumWQEStages, uint32_t kNumWQEPerStage, const auto& kWQEDone>
 struct Jetty {
     static_assert(kNumWQEStages > 0 and kNumWQEPerStage > 0);

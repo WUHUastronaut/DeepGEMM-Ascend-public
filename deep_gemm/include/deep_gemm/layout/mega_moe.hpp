@@ -24,6 +24,25 @@ using deep_gemm::layout::SymBuffer;
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes
 constexpr uint64_t kNumBufferAlignmentBytes = 512;
 
+// Combine data_as_flag packet format: 480B BF16 payload + 32B flag = 512B aligned chunk
+constexpr uint32_t kCombineFlagPayloadBytes = 480;
+constexpr uint32_t kCombineFlagPayloadElems = kCombineFlagPayloadBytes / sizeof(uint16_t);
+constexpr uint32_t kCombineFlagBytes = 32;
+constexpr uint32_t kCombineFlagChunkBytes = kCombineFlagPayloadBytes + kCombineFlagBytes;
+constexpr uint32_t kNumCombineBanks = 2;
+constexpr uint32_t kNumUrmaStageRowsPerCore = 256;
+
+// Deterministic non-zero 64-bit per-epoch flag pattern replicated across each 32B flag beat
+constexpr __aicore__ __attribute__((always_inline)) uint64_t make_combine_flag(uint64_t epoch) {
+    uint64_t x = (epoch + 1ull) * 0x9e3779b97f4a7c15ull ^ 0xd1b54a32d192ed03ull;
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebull;
+    x ^= x >> 31;
+    return x ? x : 0x5a5a5a5a5a5a5a5aull;
+}
+
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
 
@@ -156,13 +175,35 @@ struct Config {
         return (src_idx / 8 * (num_experts / num_ranks) + local_expert_idx) * 8 + src_idx % 8;
     }
 
-    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_expert_recv_idx(uint32_t src_rank_idx, uint32_t local_expert_idx) const {
-        // Use fixed source slices within the existing count allocation.
-        return static_cast<uint64_t>(src_rank_idx) * (kNumMaxExperts / num_ranks) + local_expert_idx;
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_expert_recv_idx(
+        uint32_t src_rank_idx, uint32_t local_expert_idx, uint32_t bank_idx = 0) const {
+        // Two-bank ping-pong prevents fast ranks in epoch e+1 from overwriting slow peers in epoch e.
+        return static_cast<uint64_t>(bank_idx) * kNumMaxExperts +
+               static_cast<uint64_t>(src_rank_idx) * (kNumMaxExperts / num_ranks) + local_expert_idx;
     }
 
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
         return slot_idx * num_max_tokens_per_rank + token_idx;
+    }
+
+    constexpr __aicore__ __attribute__((always_inline)) uint32_t get_num_full_combine_chunks() const {
+        return (hidden * static_cast<uint32_t>(sizeof(uint16_t))) / kCombineFlagPayloadBytes;
+    }
+
+    constexpr __aicore__ __attribute__((always_inline)) uint32_t get_combine_tail_payload_bytes() const {
+        return (hidden * static_cast<uint32_t>(sizeof(uint16_t))) % kCombineFlagPayloadBytes;
+    }
+
+    constexpr __aicore__ __attribute__((always_inline)) uint32_t get_num_combine_chunks() const {
+        return ceil_div(hidden * static_cast<uint32_t>(sizeof(uint16_t)), kCombineFlagPayloadBytes);
+    }
+
+    constexpr __aicore__ __attribute__((always_inline)) uint32_t get_combine_row_bytes() const {
+        return get_num_combine_chunks() * kCombineFlagChunkBytes;
+    }
+
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_bank_rows() const {
+        return static_cast<uint64_t>(num_topk) * num_max_tokens_per_rank;
     }
 
     template <bool kLowLatency>
@@ -253,9 +294,8 @@ public:
     uint64_t next_offset = 0;
     Buffer<uint64_t, kL2SectorBytes> dispatch_epoch{next_offset, 1};
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
-    Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
-    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero
-    Buffer<uint32_t> expert_recv_count{next_offset, kNumMaxExperts};
+    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero (2-bank ping-pong)
+    Buffer<uint32_t> expert_recv_count{next_offset, kNumCombineBanks * kNumMaxExperts, kL2SectorBytes};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
@@ -311,9 +351,24 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot
-    Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+    // Routed data_as_flag ping-pong slots: [2 banks, num_topk, num_max_tokens_per_rank, get_combine_row_bytes()]
+    Buffer<uint8_t> combine_input{
+        next_offset,
+        kNumCombineBanks * config.get_combine_bank_rows() * config.get_combine_row_bytes(),
+        kNumBufferAlignmentBytes};
+
+    // Contiguous local BF16 slot for combined shared-expert Linear2 output
+    Buffer<bf16_t> shared_output{
+        next_offset,
+        config.num_shared_experts > 0 ? static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.hidden : 0,
+        kNumBufferAlignmentBytes};
+
+    // Per-core L2-friendly URMA packed-row staging ring: [kNumAICores, kNumUrmaStageRowsPerCore, get_combine_row_bytes()]
+    Buffer<uint8_t> urma_combine_staging{
+        next_offset,
+        supports_combine_urma(config.num_ranks)
+            ? static_cast<uint64_t>(kNumAICores) * kNumUrmaStageRowsPerCore * config.get_combine_row_bytes()
+            : 0,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens
