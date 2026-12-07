@@ -7,6 +7,8 @@ import sys
 
 from cases import COMMIT, COPY, DRAIN, WAIT, JETTIES, Case, jetty_counts, matrix, placement, plans
 from run import parser, selected
+from build import MODULE_NAME, TEST_ROOT, build_spec
+from clock_align import estimate_offset
 
 
 class WorkloadTest(unittest.TestCase):
@@ -235,6 +237,20 @@ class WorkloadTest(unittest.TestCase):
         self.assertTrue(result['construction_only'])
         self.assertEqual(result['rank'], 0)
         self.assertEqual(result['plan']['receive_ids'][::2], [4, 5, 6, 7])
+
+    def test_test_extension_build_is_isolated(self):
+        spec = build_spec('/sdk', '/torch_npu')
+        self.assertEqual(spec['name'], MODULE_NAME)
+        self.assertNotEqual(spec['name'], 'deep_gemm._C')
+        self.assertTrue(all(Path(p).is_relative_to(TEST_ROOT) for p in spec['sources']))
+        self.assertTrue(Path(spec['build_directory']).is_relative_to(TEST_ROOT))
+        self.assertIn('-fvisibility=hidden', spec['extra_cflags'])
+        self.assertIn('-Wl,-Bsymbolic', spec['extra_ldflags'])
+
+    def test_clock_offset_uses_lowest_valid_rtt(self):
+        rows = [(100, 170, 180, 150)] * 63 + [(100, 160, 170, 130)]
+        self.assertEqual(estimate_offset(rows), (50, 10))
+        self.assertIsNone(estimate_offset([(0, 0, 0, 0)] * 64))
 
 
 if __name__ == '__main__':

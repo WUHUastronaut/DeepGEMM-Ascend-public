@@ -1,7 +1,11 @@
-# 通信用例场景构造
+# 隔离的通信测试算子与用例
 
-在 CPU 上列出通信场景、构造每个 rank 的操作计划，并检查路由、源/目标槽位、SGE 间隙和分阶段提交边界。
-仅依赖 Python 标准库，不加载 DeepGEMM 扩展、PyTorch 或 NPU runtime。
+迁移通信场景并通过测试专用算子执行 READ/WRITE、MTE 混跑、SGE、stage 合批和跨环检查。
+场景、Host 扩展、设备 kernel、通信适配和构建入口全部位于本目录。
+正式算子、正式 API、通信实现、依赖声明和根目录构建保持不变。
+
+CPU 的 `--list` / `--plan` 仅依赖 Python 标准库。设备执行使用单独构建的 `_comm_scenarios_test` 模块，
+通过新仓已有 `SymmBuffer` API 借用注册缓冲区；测试 READ/SGL/端点配比适配放在测试扩展内部。
 
 从仓库根目录执行：
 
@@ -38,7 +42,8 @@ python3 -m unittest discover -s tests/comm_scenarios -p 'test_*.py' -v
 - `--jetties native` 描述原生 owner 策略。`48_16`、`24_24`、`16_16`、`16_8`、`8_8`、`16_0` 或 `SIX:TWO` 描述指定的六口/两口 owner 数；SIX > 0、TWO >= 0、总数 <= 64。计划对跨机任务使用随 rank 错开的 3:1 序列，再分配到对应端点的 owner；`16_0` 全走六口。
 - READ benchmark 矩阵默认构造超过 128 MiB 的最小源工作集，计算对称槽位数和总地址范围。单个计划和 probe 默认一个槽位；`--read-working-set-mib 0 128` 可列出两种配置。这里只计算地址，没有分配或访问这片设备内存。
 
-`--list` 输出 JSONL 配置，`--plan` 输出一个 rank 的 JSON 计划。
+`--list` 输出 JSONL 配置，`--plan` 输出一个 rank 的 JSON 计划，`--run` 执行一个设备用例，
+`--run --matrix` 执行选中的矩阵。列举和计划输出标记 `construction_only: true`，设备结果另行记录。
 `--bs`、`--direction`、`--pack` 等选项过滤矩阵；jetty、SGE 布局、pause、wait 和 READ 工作集选项接受多个值，展开配置组合。
 paced 默认矩阵使用 single builder，显式选择 SIMT/SIMD 也可构造。`--plan` 每个选项只能选择一个值。
 
@@ -58,7 +63,8 @@ python3 tests/comm_scenarios/run.py --plan --suite probe --world 2 --local-world
 
 ## 七个基础功能配方
 
-这些配方保留此前 F01–F07 的功能点，供后续设备执行器使用。下列命令只构造 rank 0 的计划。
+这些配方保留此前 F01–F07 的功能点。配合 `--plan` 可检查计划；构建测试扩展后，配合下文的
+`--run` 和 torchrun 启动参数即可执行。七个固定功能用例命令见 [最小功能说明](MINIMAL_FUNCTIONAL_TEST_CN.md)。
 
 | 配方 | 功能点 | 构造参数 |
 | --- | --- | --- |
@@ -79,19 +85,80 @@ python3 tests/comm_scenarios/run.py --plan --hidden 512 --rank 0 \
   --pause-us 10 --wait-stages 1 --jetties 48_16
 ```
 
+## 目录与构建隔离
+
+```text
+cases.py / run.py / test_cases.py   场景、runner 与 CPU 检查
+build.py                          独立 Host 扩展构建/加载
+clock_align.py                    测试时钟校准和同步放行
+compile.py                        独立设备编译检查
+native/extension.cpp              测试模块绑定、独立 JIT 与 launcher
+native/descriptor_cpu.cpp         测试描述符与跨环 CPU 检查
+native/include/comm_scenario_test/
+  kernel.hpp / layout.hpp         测试 kernel、UB 和 trace 布局
+  jetty.hpp / descriptor.hpp      测试 READ/SGL 与多 BB 适配
+  channels.hpp / lane_layout.hpp  测试通道资源及 owner 配比
+  clock_kernel.hpp               测试时钟校准 kernel
+build/ / results/                 本目录内的构建、JIT 和结果产物
+```
+
+测试扩展使用 `comm_scenario_test` C++ 命名空间、隐藏符号和独立的
+`COMM_SCENARIO_TEST_*` JIT 配置。它不注册到 `deep_gemm._C`，也不修改正式扩展的 JIT 实例或配置。
+测试通道使用独立的注册名和资源生命周期；设备测试通过单独的 torchrun 进程启动。
+原先迁移分支中的测试专用 READ/SGE/配比实现保存在 `native/`，不写入正式头文件。
+
+需要准备正式仓库本来就需要的 PyTorch、torch_npu、DeepGEMM 安装及 CANN/driver 环境。
+本轮目标为 Ascend950DT / CANN 9.3；Host 编译器需支持 C++20 的 `std::format`，并具备
+`elfutils/libdwfl.h`。已有正式 `_C` 可直接复用，本测试构建不会重编或替换它，也不新增安装依赖。
+
+```bash
+git submodule update --init third-party/deep-jit
+python3 tests/comm_scenarios/build.py
+```
+
+Host 产物写入 `tests/comm_scenarios/build/host`，JIT 默认写入本目录 `build/jit`。
+可用 `COMM_SCENARIO_TEST_JIT_CACHE_DIR` 指定测试缓存；正式 `DG_*` 配置保持原样。
+
+```bash
+# 单机 8 卡，通过测试 kernel 执行 MTE WRITE。
+torchrun --standalone --nproc-per-node=8 tests/comm_scenarios/run.py \
+  --run --world 8 --plane fullmesh_only --bs 32 --hidden 512 \
+  --warmup 1 --samples 1
+
+# 在 8 台机器分别启动：NODE_RANK=0..7，MASTER_ADDR/PORT 相同。
+torchrun --nnodes=8 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  tests/comm_scenarios/run.py --run --suite paced --direction read \
+  --bs 256 --hidden 512 --builder simt --sge-layout discrete --pack 4 \
+  --mode group32p_nodrain --wait-stages 1 --jetties 48_16 --warmup 1 --samples 1
+```
+
+runner 在热身和测量后检查接收数据、源数据及保护行；probe 还检查 SQ/CQ 推进位置。
+结果默认写入本目录 `results/comm_scenarios.jsonl`。ClockAlign 在测试模块内校准并同步放行，
+不会调用本迁移曾向正式 `_C` 添加的私有接口。
+
+不占用 NPU 的设备编译检查：
+
+```bash
+python3 tests/comm_scenarios/compile.py --sdk "$ASCEND_HOME_PATH" \
+  --output tests/comm_scenarios/build/device --worlds 2 8 64
+```
+
 ## 验证边界
 
-CPU 测试检查原始 route 放置、READ 的 expert 行归属、搬运后接收槽、保护行、唯一写入、
-pack 与 stage/分组边界、矩阵选择、端点 owner 分配、小拓扑及轮换槽地址范围。
-操作表中的 `PAD_WRAP` 描述后续执行器应完成的环尾推进，CPU 测试没有执行 WQE 或消费 CQE。
+CPU 检查覆盖原始 route 放置、READ 的 expert 行归属、搬运后接收槽、保护行、唯一写入、
+pack 与 stage/分组边界、矩阵选择、owner 分配、小拓扑、轮换地址、独立构建配置和时钟偏移计算。
+C++ CPU 检查覆盖 READ/WRITE 描述符、连续/离散 SGE、SQ 跨环拷贝和端点策略。
+这些检查不证明设备传输、队列跨环或性能。
 
-所有输出都标记 `construction_only: true`。本目录没有 `--run`、设备 kernel、JIT launcher、私有 `_C` 绑定、
-队列实现或通信资源管理代码。设备执行应另行接入新仓已有能力；端口/队列/内存注册的适配不属于这个构造提交。
-此前其他分支的 F01–F07 硬件通过记录不验证这份纯 CPU 计划，也不代表 main 已有对应执行入口。
+当前开发机没有 CANN SDK、torch_npu 或 NPU，本轮的独立 Host 扩展及设备 kernel 尚未完成原生编译/运行。
+此前其他分支的 F01–F07 通过记录不能代替本次目录/模块隔离后的验证。后续需要用本分支的测试扩展
+重新完成编译与设备功能验证；不能使用旧分支的扩展冒充本模块。
 
 ## 来源和范围
 
 对照 TileXR `feat/urma-stage-pacing-merge` 的 `eb1b5c1c`：
 `tools/urma_coalesce_bench/{run.py,run_grouped_32p.py,run_stage_merge.py,probe/run.py,host/plan.cpp,host/main.cpp}`。
-本提交基于 DeepGEMM 的 main，只增加 `tests/comm_scenarios/` 文件。
+本提交基于 DeepGEMM 的 main，只修改 `tests/comm_scenarios/` 文件。
+本目录保留测试算子与适配层，复用仓库已有的缓冲区、设备基础原语和 SDK。
 迁移五类场景的构造逻辑；旧仓控制面、物理 SQ 深度覆盖、WQE/CQE 原始字节检查和性能报表不在迁移范围内。
