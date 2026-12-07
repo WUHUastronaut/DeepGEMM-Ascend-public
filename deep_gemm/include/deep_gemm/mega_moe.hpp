@@ -378,8 +378,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
                     notify<PIPE_MTE2, PIPE_V>(kReduceFull, s);
                     wait<PIPE_MTE2, PIPE_V>(kReduceFull, s);
-                    vf_combine_reduce_sentinel<kHasSharedExperts>(ub_inputs, ub_output, num_routed, kConfig.hidden,
-                                                                  ub_sentinel_status, s);
+                    constexpr bool kCheck512BOnly = (kRowBytes % 512 == 0);
+                    vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
+                        ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s);
                 }
             };
 
