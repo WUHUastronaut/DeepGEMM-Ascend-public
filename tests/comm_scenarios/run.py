@@ -7,8 +7,10 @@ import json
 import os
 from pathlib import Path
 import statistics
+import sys
 
 from cases import COPY, Case, describe, jetty_counts, matrix, plans
+from checkpoint import VERSION, append_result, case_key, completed_cases, source_signature
 
 
 def jetty_arg(value):
@@ -29,6 +31,7 @@ def parser():
     p.add_argument('--world', type=int, default=64)
     p.add_argument('--local-world', type=int, default=8, help='ranks per host; variable only for probe')
     p.add_argument('--matrix', action='store_true', help='execute all selected cases in a suite')
+    p.add_argument('--resume', action='store_true', help='skip matching passed cases already recorded in --output')
     p.add_argument('--bs', type=int, choices=(32, 64, 128, 256, 512, 1024))
     p.add_argument('--hidden', type=int, default=5120)
     p.add_argument('--direction', choices=('read', 'write'))
@@ -247,9 +250,69 @@ def run_case(c, args, group):
                     plane: [count / (us * 1000 * world) for us in slowest] for plane, count in totals.items()})
 
 
+def execute_cases(chosen, args, dist):
+    """Agree on one selection and let rank 0 alone read/write the checkpoint."""
+    import hashlib
+
+    group = dist.group.WORLD
+    rank = dist.get_rank()
+    signature = source_signature()
+    keys = [case_key(c, args.warmup, args.samples, signature) for c in chosen]
+    selection = hashlib.sha256(json.dumps(keys).encode()).hexdigest()
+    peers = [None] * dist.get_world_size()
+    dist.all_gather_object(peers, selection, group=group)
+    if len(set(peers)) != 1:
+        raise ValueError('all ranks must use the same cases, warmup/samples and test source')
+    decision = [None]
+    if rank == 0:
+        try:
+            done = completed_cases(args.output, signature)
+            pending = [index for index, key in enumerate(keys) if not args.resume or key not in done]
+            decision[0] = dict(pending=pending, error=None)
+        except (OSError, ValueError) as error:
+            decision[0] = dict(error=f'{type(error).__name__}: {error}')
+    dist.broadcast_object_list(decision, src=0, group=group)
+    if decision[0]['error']:
+        raise RuntimeError('cannot read checkpoint: ' + decision[0]['error'])
+    pending = decision[0]['pending']
+    if args.resume and rank == 0:
+        print(json.dumps(dict(event='resume', selected=len(chosen), skipped=len(chosen) - len(pending),
+                              pending=len(pending))), flush=True)
+    for index in pending:
+        c = chosen[index]
+        checkpoint = dict(version=VERSION, key=keys[index], code=signature)
+        try:
+            if c.backend_constraint():
+                receipt = describe(c) | dict(status='unsupported')
+            else:
+                receipt = run_case(c, args, group)
+        except Exception as error:
+            if rank == 0:
+                try:
+                    append_result(args.output, dict(case=asdict(c), status='failed', warmup=args.warmup,
+                                  samples=args.samples, error=f'{type(error).__name__}: {error}', checkpoint=checkpoint))
+                except (OSError, ValueError) as write_error:
+                    print(f'Could not record failed case: {write_error}', file=sys.stderr, flush=True)
+            raise
+        receipt['checkpoint'] = checkpoint
+        write_error = [None]
+        if rank == 0:
+            try:
+                append_result(args.output, receipt)
+                print(json.dumps(receipt), flush=True)
+            except (OSError, ValueError) as error:
+                write_error[0] = f'{type(error).__name__}: {error}'
+        # Peers cannot start another case before rank 0 has durably recorded this one.
+        dist.broadcast_object_list(write_error, src=0, group=group)
+        if write_error[0]:
+            raise RuntimeError('cannot write checkpoint: ' + write_error[0])
+
+
 def main():
     p = parser()
     args = p.parse_args()
+    if args.resume and not args.run:
+        p.error('--resume requires --run')
     chosen = list(dict.fromkeys(selected(args)))
     if not chosen:
         p.error('no cases match the selection')
@@ -282,17 +345,9 @@ def main():
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
     dist.init_process_group('hccl', timeout=timedelta(minutes=10))
     try:
-        for c in chosen:
-            c.validate()
-            if c.backend_constraint():
-                receipt = describe(c) | dict(status='unsupported')
-            else:
-                receipt = run_case(c, args, dist.group.WORLD)
-            if dist.get_rank() == 0:
-                args.output.parent.mkdir(parents=True, exist_ok=True)
-                with args.output.open('a') as output:
-                    output.write(json.dumps(receipt) + '\n')
-                print(json.dumps(receipt), flush=True)
+        if dist.get_world_size() != args.world or int(os.environ['LOCAL_WORLD_SIZE']) != args.local_world:
+            raise ValueError('torchrun world/local world must match the selected topology')
+        execute_cases(chosen, args, dist)
     finally:
         dist.destroy_process_group()
 

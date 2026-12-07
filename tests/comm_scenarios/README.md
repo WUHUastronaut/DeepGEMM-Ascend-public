@@ -61,6 +61,36 @@ python3 tests/comm_scenarios/run.py --plan --suite probe --world 2 --local-world
   --plane clos_only --direction read --builder simd --pack 4 --probe wrap
 ```
 
+## 矩阵批跑与断点续跑
+
+`--run --matrix` 顺序执行筛选后的配置；增加 `--resume` 后，读取同一个 `--output`
+JSONL，跳过已通过且配置、预热/采样轮数、测试源码和仓库头文件指纹均匹配的用例。
+这是用例粒度的续跑：失败或中断的用例会从预热开始重跑，不从 kernel 内部或某个采样轮恢复。
+
+例如两卡探针矩阵包含 normal 和 wrap 两个配置。首次执行与中断后的恢复使用相同命令和结果路径：
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
+  tests/comm_scenarios/run.py --run --matrix --resume \
+  --suite probe --world 2 --local-world 2 --plane fullmesh_only \
+  --bs 256 --hidden 512 --direction write --builder simt --pack 4 \
+  --sge-layout contiguous --warmup 1 --samples 1 \
+  --output tests/comm_scenarios/results/probe-resume.jsonl
+```
+
+多机执行时所有节点使用相同选择参数。只有 rank 0 读取结果并广播待执行清单，
+其它 rank 不读取各自本地的结果文件；每例结果完成写入并同步落盘后才开始下一例。
+`event=resume` 的启动日志报告 selected、skipped 和 pending 数量，不写入结果 JSONL。
+
+实际失败仍会终止本次任务。能捕获到的失败记录为 `status=failed`，重跑成功后追加新的 passed，
+历史记录保留；同一配置以最后一个匹配指纹的记录为准。未完成、unsupported、测量值不完整
+或旧版本缺少 checkpoint 指纹的记录均不会被视为已通过。不带 `--resume` 时照常重新执行。
+末尾被写断的半条 JSON 会先备份为结果文件旁的 `.partial-*` 文件，再恢复到完整记录边界；
+中间记录损坏则报错，不继续追加。
+
+每个独立任务使用不同的结果文件，不支持多个作业同时写同一个 `--output`。
+更换主机、NPU、驱动或运行环境时应使用新的结果路径；源码指纹不代替硬件和环境身份。
+
 ## 七个基础功能配方
 
 这些配方保留此前 F01–F07 的功能点。配合 `--plan` 可检查计划；构建测试扩展后，配合下文的

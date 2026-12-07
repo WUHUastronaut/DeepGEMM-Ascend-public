@@ -4,7 +4,8 @@
 
 本目录来自 [原测试 PR #3](https://github.com/WUHUastronaut/DeepGEMM-Ascend-public/pull/3)
 的提交 `fe60dadde1f3be72888b971ada21760fa3dea555`，移入目标 `develop/main`
-基线 `16cdc6b21273b80d7020d841c647481fedc4e4a0`。测试实现保持原样，只调整目标分支说明并补充本记录。
+基线 `16cdc6b21273b80d7020d841c647481fedc4e4a0`。测试 kernel 和 Host 适配保持原样；
+Python runner 增加 `--resume` 断点续跑，并补充相应记录与检查。
 以目标分支为基线消除原 `main` 历史带来的冲突，目标仓的正式源码、API、依赖、submodule 与构建入口均保留。
 
 ## 已完成的实机检查
@@ -51,17 +52,46 @@ torchrun --nnodes=8 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 针对目标基线复核既有 `SymmBuffer(rank, world, group, bytes)` 构造方式与只读
 `buffer` / `buffer_ptrs` 接口；独立测试扩展仍通过这三个既有接口借用注册内存。
-测试文件的运行时代码与已测 `fe60dad` 相同，已逐文件核对。
+测试 kernel 与 Host 适配和已测 `fe60dad` 相同，已逐文件核对；
+Python 调度的续跑变更另做下述检查。
 
 | 检查 | 结果 | 边界 |
 | --- | --- | --- |
-| Python CPU 检查 | 13 项通过 | 在目标基线上的最终测试代码，禁用 site-packages 执行 |
+| Python CPU 检查 | 28 项通过 | 原有 13 项及新增 15 项续跑检查，禁用 site-packages 执行 |
 | 独立 Host 扩展 | 编译通过，退出码 0 | 使用目标基线头文件及相同 DeepJIT `18fe520` |
 | B01 设备 kernel | 编译通过，退出码 0 | `comm_scenario_test::run<64, false, 1>`，dav-3510 / CANN 9.3 |
 | 正式代码差异 | 无 | 变更全部位于 `tests/comm_scenarios/` |
 
 目标基线的构建复核没有占用 NPU 或额外启动设备用例。上面的实机数据来自原测试提交 `fe60dad`；
 不能将其表述为已经在目标基线重建正式 `_C` 并重跑设备测试。
+
+## 断点续跑检查
+
+新增 CPU 检查覆盖完整配置/轮数/源码指纹、失败重试、旧记录和不完整测量拒绝、
+末尾半条记录备份恢复、中间损坏报错、rank 选择一致性、rank 0 读写及不启用续跑时的原有行为。
+
+使用两个真实 Gloo rank 注入第二个用例失败，再恢复到同一 JSONL：第一次保留 passed/failed，
+第二次只重跑失败项，第三次跳过全部；两个 rank 的实际调用序列均为 normal、wrap、wrap。
+还故意让非 rank 0 的本地结果文件无效，确认它始终使用 rank 0 广播的清单。
+此检查只验证 CPU 调度，不是设备吞吐测量。
+
+两张空闲 Ascend950DT 上的 HCCL 实机检查也通过，使用 SIMT、连续 4 段 SGE、
+机内 CTP WRITE 的 normal/wrap 两个配置，各做 1 轮预热和 1 轮采样：
+
+| 启动 | 选中 | 跳过 | 实际执行 | 结果文件中的 passed 条数 |
+| --- | ---: | ---: | ---: | ---: |
+| 只选 normal 首次执行 | 1 | 0 | 1 | 1 |
+| 扩为 normal/wrap 并续跑 | 2 | 1 | 1 | 2 |
+| 再次执行相同矩阵并续跑 | 2 | 2 | 0 | 2 |
+
+三次成功启动均退出 0；源码指纹为
+`e27767dd3ce2de93ed9046a9822447d6cda8bef56b3c8d1d8b1b59e299b6b2ff`，与待提交源码一致。
+第三次仅初始化进程组并确认进度，没有执行测试 kernel，未重复追加结果。
+
+期间一次重启在第一条 HCCL 元数据 all-gather、进入用例前出现 AICPU 初始化错误（507018），
+随后最小 all-gather/broadcast 检查、完整恢复和全部跳过检查均通过。原失败日志保留，
+本改动不声称修复该启动异常。另有占用检查返回 unknown 时按要求未启动设备进程。
+本次 HCCL 续跑检查仅覆盖单机两 rank，未重新做 64 rank 的续跑验收。
 
 ## 覆盖边界
 
