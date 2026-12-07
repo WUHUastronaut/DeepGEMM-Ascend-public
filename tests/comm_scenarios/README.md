@@ -44,6 +44,11 @@ python3 -m unittest discover -s tests/comm_scenarios -p 'test_*.py' -v
 
 `--list` 输出 JSONL 配置，`--plan` 输出一个 rank 的 JSON 计划，`--run` 执行一个设备用例，
 `--run --matrix` 执行选中的矩阵。列举和计划输出标记 `construction_only: true`，设备结果另行记录。
+矩阵中某例的数据或队列校验失败时，所有 rank 在已有的全局校验后结束该例，写出
+`status: failed` 和错误信息，然后继续下一例。最后打印 `COMM_MATRIX_SUMMARY`，统计
+passed/failed/unsupported；有失败时，在整个矩阵跑完后返回退出码 1。
+单例 `--run` 保持失败即报错。设备崩溃、通信超时、编译或初始化异常仍终止运行，
+以免在已损坏或 rank 不同步的状态中继续；这里没有增加进程重启或额外协调服务。
 `--bs`、`--direction`、`--pack` 等选项过滤矩阵；jetty、SGE 布局、pause、wait 和 READ 工作集选项接受多个值，展开配置组合。
 paced 默认矩阵使用 single builder，显式选择 SIMT/SIMD 也可构造。`--plan` 每个选项只能选择一个值。
 

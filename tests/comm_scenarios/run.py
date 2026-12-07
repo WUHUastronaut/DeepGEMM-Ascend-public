@@ -11,6 +11,10 @@ import statistics
 from cases import COPY, Case, describe, jetty_counts, matrix, plans
 
 
+class CaseValidationError(RuntimeError):
+    """Every rank reached the same failed payload/queue validation boundary."""
+
+
 def jetty_arg(value):
     try:
         jetty_counts(value)
@@ -224,7 +228,7 @@ def run_case(c, args, group):
                                       expected=int(expected_cpu[word].item()), actual=int(actual_cpu[word].item()))
                     detail['regions'].append(region)
             print('COMM_MISMATCH ' + json.dumps(detail), flush=True)
-            raise RuntimeError(f'payload mismatch at epoch {epoch}; local rank {rank} valid={valid}')
+            raise CaseValidationError(f'global validation failed at epoch {epoch}; local rank {rank} valid={valid}')
 
     local = torch.tensor(durations, dtype=torch.float32, device=device)
     gathered = torch.empty(world * args.samples, dtype=local.dtype, device=device)
@@ -281,13 +285,20 @@ def main():
     from datetime import timedelta
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
     dist.init_process_group('hccl', timeout=timedelta(minutes=10))
+    counts = dict(passed=0, failed=0, unsupported=0)
     try:
         for c in chosen:
             c.validate()
             if c.backend_constraint():
                 receipt = describe(c) | dict(status='unsupported')
             else:
-                receipt = run_case(c, args, dist.group.WORLD)
+                try:
+                    receipt = run_case(c, args, dist.group.WORLD)
+                except CaseValidationError as error:
+                    if not args.matrix:
+                        raise
+                    receipt = dict(case=asdict(c), status='failed', error=str(error))
+            counts[receipt['status']] += 1
             if dist.get_rank() == 0:
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 with args.output.open('a') as output:
@@ -295,6 +306,11 @@ def main():
                 print(json.dumps(receipt), flush=True)
     finally:
         dist.destroy_process_group()
+    if args.matrix:
+        if int(os.environ['RANK']) == 0:
+            print('COMM_MATRIX_SUMMARY ' + json.dumps(counts), flush=True)
+        if counts['failed']:
+            raise SystemExit(1)
 
 
 if __name__ == '__main__':
