@@ -45,24 +45,33 @@ struct DrainState {
         return completed == completions;
     }
 
-    __aicore__ __forceinline__ bool poll_one() {
+    __aicore__ __forceinline__ bool poll_ready() {
         if (completed == completions)
             return true;
-        const uint32_t tail = completed;
-        const auto cqe = reinterpret_cast<__gm__ uint32_t*>(cq +
-            static_cast<uint64_t>(tail & (cq_depth - 1)) * cqe_bytes);
-        const uint32_t header = asc_load_dev(cqe);
-        if (((header >> 2) & 1) == ((tail & cq_depth) != 0))
-            return false;
-        assert((header >> 16) == 0);
         const auto sq_tail_ptr = reinterpret_cast<__gm__ uint32_t*>(sq_tail);
-        const uint32_t prev_sq_tail = asc_load_dev(sq_tail_ptr);
-        const uint32_t completed_slot = asc_load_dev(cqe + 1) & (sq_depth - 1);
-        const uint32_t completed_head = prev_sq_tail + ((completed_slot - prev_sq_tail) & (sq_depth - 1)) + 1;
-        ++ completed;
-        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_tail), completed);
-        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_doorbell), completed & 0x00ffffffu);
-        asc_store_dev(sq_tail_ptr, completed_head);
+        uint32_t cur_sq_tail = 0;
+        bool drained = false;
+        while (completed != completions) {
+            const uint32_t tail = completed;
+            const auto cqe = reinterpret_cast<__gm__ uint32_t*>(cq +
+                static_cast<uint64_t>(tail & (cq_depth - 1)) * cqe_bytes);
+            const uint32_t header = asc_load_dev(cqe);
+            if (((header >> 2) & 1) == ((tail & cq_depth) != 0))
+                break;
+            assert((header >> 16) == 0);
+            if (not drained) {
+                cur_sq_tail = asc_load_dev(sq_tail_ptr);
+                drained = true;
+            }
+            const uint32_t completed_slot = asc_load_dev(cqe + 1) & (sq_depth - 1);
+            cur_sq_tail = cur_sq_tail + ((completed_slot - cur_sq_tail) & (sq_depth - 1)) + 1;
+            ++ completed;
+        }
+        if (drained) {
+            asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_tail), completed);
+            asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_doorbell), completed & 0x00ffffffu);
+            asc_store_dev(sq_tail_ptr, cur_sq_tail);
+        }
         return completed == completions;
     }
 };
