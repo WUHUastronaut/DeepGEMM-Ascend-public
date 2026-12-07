@@ -109,6 +109,7 @@ constexpr PipeEvent<PIPE_V, PIPE_S> kSentinelChecked{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{3};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
 constexpr uint32_t kSentinelStatusBytes = 256;
+constexpr uint32_t kSentinelHeaderBytes = 2 * kSentinelStatusBytes;
 constexpr uint32_t kCombinePendingWindow = 16;
 constexpr uint32_t kMaxInactiveResetSlabRows = 32;
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kReduceFull{5};
@@ -164,7 +165,7 @@ __aicore__ constexpr uint32_t combine_meta_row_bytes() {
 
 template <const auto& kWorkspace>
 __aicore__ constexpr uint32_t combine_sentinel_base_addr() {
-    return kSentinelStatusBytes + kCombinePendingWindow * combine_meta_row_bytes<kWorkspace>();
+    return kSentinelHeaderBytes + kCombinePendingWindow * combine_meta_row_bytes<kWorkspace>();
 }
 
 template <const auto& kWorkspace, bool kSentinel, typename rmsnorm_type>
@@ -652,8 +653,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     static_assert(kRowBytes <= UBSizeBytes and kRowBytes % sizeof(vector_uint32_t) == 0);
     constexpr ub_ptr<uint16_t> ub_sentinel_status(1, kSentinelStatusBytes / sizeof(uint16_t), 0);
     constexpr uint32_t kMetaRowBytes = combine_meta_row_bytes<kWorkspace>();
-    constexpr ub_ptr<uint32_t> ub_token_meta(kCombinePendingWindow, kMetaRowBytes / sizeof(uint32_t), kSentinelStatusBytes);
-    constexpr uint32_t kReduceBaseAddr = kSentinel ? (kRMSNorm ? kSentinelStatusBytes : combine_sentinel_base_addr<kWorkspace>()) : 0;
+    constexpr ub_ptr<uint32_t> ub_token_meta(kCombinePendingWindow, kMetaRowBytes / sizeof(uint32_t), kSentinelHeaderBytes);
+    constexpr uint32_t kReduceBaseAddr = kSentinel ? (kRMSNorm ? kSentinelHeaderBytes : combine_sentinel_base_addr<kWorkspace>()) : 0;
     constexpr uint32_t kReduceEndAddr = kSentinel ? UBSizeBytes
                                                   : (kLowLatency and not kRMSNorm ? UBSizeBytes - kDataBlockBytes : UBSizeBytes);
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type, true>(kReduceBaseAddr, kReduceEndAddr);
@@ -671,11 +672,11 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     }
 
     if constexpr (kSentinel) {
-        // Reuse the unused tail 32B of ub_sentinel_status as a constant 0xFFFF block for Consume-then-Reset on active_bank.
-        constexpr uint32_t kSentinelBlockOffset = kSentinelStatusBytes - sizeof(vector_uint32_t);
-        static_assert(kSentinelBlockOffset >= kMaxReduceStages * sizeof(uint16_t) and
-                      kSentinelBlockOffset % kDataBlockBytes == 0);
-        constexpr ub_ptr<uint8_t> ub_sentinel_block(1, sizeof(vector_uint32_t), kSentinelBlockOffset);
+        // Reserve a dedicated 256B vector slot after ub_sentinel_status for Consume-then-Reset 0xFFFF stores.
+        static_assert(kSentinelStatusBytes >= sizeof(vector_uint32_t) and
+                      kSentinelStatusBytes % kDataBlockBytes == 0 and
+                      kSentinelHeaderBytes >= kSentinelStatusBytes + sizeof(vector_uint32_t));
+        constexpr ub_ptr<uint8_t> ub_sentinel_block(1, sizeof(vector_uint32_t), kSentinelStatusBytes);
         notify<PIPE_MTE3, PIPE_V>(kSentinelUBReady);
         wait<PIPE_MTE3, PIPE_V>(kSentinelUBReady);
         vf_fill_sentinel<sizeof(vector_uint32_t)>(ub_sentinel_block.template ptr<uint32_t>());
