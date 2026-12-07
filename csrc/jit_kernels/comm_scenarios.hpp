@@ -9,7 +9,7 @@ static void launch(void* buffer, int64_t* offsets, void* channels, int64_t* oper
                    uint32_t num_owners, uint32_t builder, bool force_urma, int64_t* trace) {
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags.emplace_back("-std=c++17");
-    const auto kernel = jit->compile("comm_scenarios", fmt::format(R"(
+    const auto kernel = jit->compile("comm_scenarios", std::format(R"(
 #include <deep_gemm/testing/comm_scenarios.hpp>
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::comm_scenarios::run<{}, {}, {}>);
