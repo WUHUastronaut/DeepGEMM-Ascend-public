@@ -1,7 +1,8 @@
 import unittest
 from dataclasses import replace
 
-from cases import COMMIT, COPY, DRAIN, WAIT, JETTIES, Case, matrix, placement, plans
+from cases import COMMIT, COPY, DRAIN, WAIT, JETTIES, Case, jetty_counts, matrix, placement, plans
+from run import parser, selected
 
 
 class WorkloadTest(unittest.TestCase):
@@ -34,13 +35,18 @@ class WorkloadTest(unittest.TestCase):
                     continue
                 self.assertLessEqual(size, c.pack * c.row_bytes)
                 self.assertEqual(size % c.row_bytes, 0)
+                if c.builder != 'single':
+                    self.assertEqual(abs(sges), size // c.row_bytes)
+                    self.assertEqual(sges > 0, c.sge_stride == 2)
+                else:
+                    self.assertEqual(sges, 0)
                 sender, receiver = (rank, peer) if c.direction == 'write' else (peer, rank)
                 src, dst = (local, remote) if c.direction == 'write' else (remote, local)
                 src //= c.row_bytes
                 dst = dst // c.row_bytes - plan['source_rows']
                 for offset in range(size // c.row_bytes):
-                    src_row = src + offset * (2 if sges and c.direction == 'write' else 1)
-                    dst_row = dst + offset * (2 if sges and c.direction == 'read' else 1)
+                    src_row = src + offset * (2 if sges > 0 and c.direction == 'write' else 1)
+                    dst_row = dst + offset * (2 if sges > 0 and c.direction == 'read' else 1)
                     key = receiver, dst_row
                     self.assertNotIn(key, seen)
                     seen.add(key)
@@ -51,7 +57,16 @@ class WorkloadTest(unittest.TestCase):
     def test_write_read_preaggregation_and_pack_ownership(self):
         for c in (Case(bs=32, pack=3),
                   Case(world=8, bs=32, pack=4, plane='fullmesh_only', direction='read'),
-                  Case(bs=32, pack=4, plane='clos_only', layout='pre_aggregated', scope='peer')):
+                  Case(bs=32, pack=4, plane='clos_only', layout='pre_aggregated', scope='peer'),
+                  Case(suite='paced', bs=256, hidden=512, pack=4, mode='group32p',
+                       pause_us=10, wait_stages=1, jetties='16_8', scope='peer'),
+                  Case(suite='paced', bs=256, hidden=512, pack=4, mode='group32p_nodrain',
+                       pause_us=10, wait_stages=1, jetties='48_16', scope='peer', direction='read',
+                       dtype='fp8_scale', builder='simt', sge_layout='discrete'),
+                  Case(suite='probe', bs=32, hidden=512, pack=4, plane='clos_only', direction='read',
+                       dtype='fp8_scale', builder='simd', probe='wrap', jetties='16_0'),
+                  Case(suite='controls', bs=32, hidden=512, pack=3, plane='clos_only',
+                       layout='pre_aggregated', builder='simd', sge_layout='discrete')):
             with self.subTest(case=c):
                 self.check_transfer(c)
 
@@ -77,8 +92,9 @@ class WorkloadTest(unittest.TestCase):
             for builder in ('simt', 'simd'):
                 for pack in range(1, 5):
                     c = Case(bs=32, direction=direction, builder=builder, pack=pack, jetties='16_8')
-                    with self.subTest(case=c):
-                        self.check_transfer(c)
+                    for layout in ('contiguous', 'discrete'):
+                        with self.subTest(case=c, layout=layout):
+                            self.check_transfer(replace(c, sge_layout=layout))
                     for probe in (('normal', 'wrap') if pack > 1 else ('normal',)):
                         self.check_transfer(replace(c, suite='probe', probe=probe, plane='clos_only'))
 
@@ -109,12 +125,91 @@ class WorkloadTest(unittest.TestCase):
         for c in (Case(direction='read'), Case(builder='simt'), Case(jetties='48_16'), Case(suite='probe', builder='simd')):
             self.assertIsNone(c.unsupported())
         self.assertEqual(len(list(matrix('grouped'))), 80)
-        self.assertEqual(len(list(matrix('paced'))), 72)
+        self.assertEqual(len(list(matrix('paced'))), 2256)
         self.assertEqual(len(list(matrix('bandwidth', 8))), 288)
         with self.assertRaisesRegex(ValueError, 'pre_aggregated requires clos_only'):
             Case(layout='pre_aggregated').validate()
         with self.assertRaises(ValueError):
             replace(Case(suite='paced'), bs=32, mode='group32p').validate()
+
+    def test_read_preserves_original_expert_initiator(self):
+        c = Case(bs=32, direction='read', builder='simt', pack=4)
+        table = plans(c)
+        for rank, plan in enumerate(table):
+            # Independent source contract: localIds are the expert's receive
+            # rows for READ; remoteIds on each token-origin rank are sources.
+            expected_receive = [route for (expert, _), rows in sorted(placement(c).items())
+                                if expert == rank for _, route in rows]
+            expected_source = [route for (_, origin), rows in sorted(placement(c).items())
+                               if origin == rank for _, route in rows]
+            self.assertEqual(plan['receive_ids'], expected_receive)
+            self.assertEqual(plan['source_ids'], expected_source)
+            self.assertTrue(all(route % 64 == rank for route in plan['receive_ids']))
+        self.check_transfer(c)
+
+    def test_matrix_covers_source_controls_and_paced_selectors(self):
+        for flags in (['--suite', 'paced', '--direction', 'read', '--pack', '4'],
+                      ['--suite', 'controls', '--bs', '512', '--builder', 'simt']):
+            cases = list(selected(parser().parse_args(['--list'] + flags)))
+            self.assertTrue(cases)
+            for c in cases:
+                c.validate()
+        controls = list(matrix('controls'))
+        self.assertEqual({(c.bs, c.builder, c.batch) for c in controls},
+                         {(bs, builder, batch) for bs in (256, 512, 1024)
+                          for builder in ('single', 'simt', 'simd') for batch in (4, 8, 16, 32)})
+        flags = ['--list', '--suite', 'paced', '--bs', '256', '--mode', 'group32p',
+                 '--direction', 'read', '--pack', '4', '--builder', 'simt',
+                 '--jetties', '8:4', '12:4', '--pause-us', '0', '13', '--wait-stages', '0', '1', '3']
+        cases = list(selected(parser().parse_args(flags)))
+        self.assertEqual({(c.jetties, c.pause_us, c.wait_stages) for c in cases},
+                         {(jetty, pause, wait) for jetty in ('8_4', '12_4') for pause in (0, 13) for wait in (0, 1)})
+        self.assertTrue(all(c.builder == 'simt' for c in cases))
+
+    def test_small_probe_topologies_and_custom_allocations(self):
+        for world, local_world, plane in ((2, 2, 'fullmesh_only'), (2, 1, 'clos_only'),
+                                          (4, 2, 'clos_only'), (6, 3, 'fullmesh_only'), (16, 8, 'clos_only')):
+            for direction in ('read', 'write'):
+                for layout in ('contiguous', 'discrete'):
+                    c = Case(suite='probe', world=world, local_world=local_world, plane=plane,
+                             builder='simt', direction=direction, pack=4, sge_layout=layout)
+                    with self.subTest(case=c):
+                        self.check_transfer(c)
+                        self.assertIsNone(c.unsupported())
+                        for rank, p in enumerate(plans(c)):
+                            for op, peer, *_ in p['operations']:
+                                if op == COPY:
+                                    self.assertEqual(rank // local_world == peer // local_world,
+                                                     plane == 'fullmesh_only')
+        for allocation in ('8:4', '12_4', '1:0'):
+            c = Case(bs=32, jetties=allocation, direction='read')
+            c.validate()
+            self.assertEqual(c.owner_count, sum(jetty_counts(allocation)) + 7)
+            self.check_transfer(c)
+        with self.assertRaises(ValueError):
+            Case(jetties='64:1').validate()
+        with self.assertRaises(ValueError):
+            Case(suite='probe', world=2, local_world=1, plane='fullmesh_only', builder='simt').validate()
+
+    def test_rotating_read_sources_exceed_working_set(self):
+        c = Case(bs=32, direction='read', read_working_set_mib=128)
+        table = plans(c)
+        self.assertEqual(len({p['slot_bytes'] for p in table}), 1)
+        self.assertEqual(len({p['slots'] for p in table}), 1)
+        self.assertGreater(table[0]['read_source_bytes'], 128 << 20)
+        self.check_transfer(c)
+        # Check two different physical slots with an independent address map.
+        for slot in (0, table[0]['slots'] - 1):
+            for rank, p in enumerate(table):
+                for op, peer, local, remote, size, sges in p['operations']:
+                    if op != COPY:
+                        continue
+                    local += slot * p['slot_bytes']
+                    remote += slot * p['slot_bytes']
+                    self.assertLessEqual(local + size, p['region_bytes'])
+                    self.assertLessEqual(remote + size, table[peer]['region_bytes'])
+        with self.assertRaisesRegex(ValueError, 'READ working set'):
+            replace(c, direction='write').validate()
 
 
 if __name__ == '__main__':

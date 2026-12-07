@@ -307,7 +307,7 @@ static void register_apis(py::module_& m) {
                                     bool use_urma, uint64_t pause_cycles, uint32_t row_bytes,
                                     int32_t six, uint32_t builder, bool force_urma, const torch::Tensor& trace) {
         const auto world = handle.buffer_ptrs.size();
-        TORCH_CHECK((world == 8 or world == 64) and rank < world and
+        TORCH_CHECK(((force_urma and world >= 2 and world <= 64) or world == 8 or world == 64) and rank < world and
                     reinterpret_cast<uintptr_t>(handle.buffer.data_ptr()) ==
                         static_cast<uint64_t>(handle.buffer_ptrs[rank]), "invalid scenario rank/world");
         TORCH_CHECK(not use_urma or handle.scenario_urma != nullptr or handle.allocation->urma != nullptr, "prepare native URMA first");

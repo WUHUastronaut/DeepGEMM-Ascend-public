@@ -186,10 +186,12 @@ __global__ __mix__(0, 1) void run(__gm__ uint8_t* buffer, __gm__ int64_t* offset
             const uint32_t peer = asc_load_dev(op + 1);
             const uint64_t local = asc_load_dev(op + 2), remote = asc_load_dev(op + 3);
             const uint32_t bytes = asc_load_dev(op + 4);
-            const uint32_t sges = asc_load_dev(op + 5);
-            const uint32_t count = sges == 0 ? 1 : sges;
+            // Positive counts have guard rows; negative counts are contiguous
+            // multi-SGE descriptors. Zero keeps the packed single-SGE path.
+            const int32_t sges = asc_load_dev(op + 5);
+            const uint32_t count = sges == 0 ? 1 : (sges < 0 ? -sges : sges);
             const uint32_t segment_bytes = bytes / count;
-            const uint64_t stride = sges == 0 ? bytes : row_bytes * 2;
+            const uint64_t stride = sges == 0 ? bytes : row_bytes * (sges > 0 ? 2 : 1);
             assert(count <= 4 and bytes % count == 0 and bytes <= kMaxBytes);
             if (force_urma or peer / 8 != rank / 8) {
                 post<kRead, kBuilder>(jetty, peer, remote, buffer + local, segment_bytes, count, stride);

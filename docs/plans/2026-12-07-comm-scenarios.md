@@ -35,3 +35,32 @@ variants. The green POD cluster is authorized for CPU and compile checks only;
 do not initialize NPU devices, allocate device memory, initialize communication,
 or launch kernels during that validation. Hardware transfer correctness remains
 unverified until separately authorized device validation.
+
+## Scenario coverage follow-up after PR #1
+
+The user requested completion of the scenario construction after comparing merged
+branch `526ad17` with TileXR `eb1b5c1c`. Reuse native communication and keep
+production endpoint/registration/queue management unchanged.
+
+1. Restore READ's expert initiator and the source/receive row contracts from
+   TileXR `host/plan.cpp` and `host/main.cpp`.
+2. Separate contiguous benchmark SGEs from discrete probe SGEs. Encode the layout
+   in the private operation table and update only its test kernel decoder.
+3. Complete controls and paced matrices; accept lists of stage pauses, merge
+   spans and custom six/two owner allocations through the existing native API.
+4. Construct 2..64-rank probes with 1..8 ranks per host. Keep native CLOS's
+   power-of-two ranks-per-host restriction visible. Broaden the private launch
+   rank guard for forced-CTP probes; do not modify production communication.
+5. Add symmetric READ slot rotation exceeding a configurable source working
+   set. Default benchmark matrices to the old 128 MiB target; minimal single
+   cases keep one slot. Initialize sources before rounds and clear receive
+   slots before reuse.
+6. Validate the independent READ row oracle, complete transfer/guard simulation,
+   matrix selections, custom owner counts, topology and rotated slot bounds.
+   Run portable descriptor tests and Python checks. Local CANN/Ascend hardware
+   is absent, so native compilation and device transfer remain unverified for
+   the follow-up; PR #1's seven passes apply to its earlier code only.
+
+Update the existing runner README, minimal commands and validation record with
+these contracts. Old raw WQE/CQE inspection, physical queue-depth overrides and
+performance-report formats are outside this scenario-construction follow-up.

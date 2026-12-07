@@ -11,7 +11,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sdk', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--worlds', type=int, nargs='+', default=[2, 8, 64],
+                        help='rank template sizes to compile, including the two-rank probe')
     args = parser.parse_args()
+    if any(not 2 <= world <= 64 for world in args.worlds):
+        parser.error('worlds must be in [2, 64]')
     repo = Path(__file__).resolve().parents[2]
     sdk = args.sdk.resolve()
     compiler = sdk / 'bin/bisheng'
@@ -31,7 +35,7 @@ def main():
             path = sdk / arch / rel
             if path.is_dir():
                 includes.append(path)
-    for world, read, builder in itertools.product((8, 64), (False, True), range(3)):
+    for world, read, builder in itertools.product(args.worlds, (False, True), range(3)):
         name = f'world{world}-read{int(read)}-builder{builder}'
         source = output / f'{name}.asc'
         source.write_text('#include <deep_gemm/testing/comm_scenarios.hpp>\n'

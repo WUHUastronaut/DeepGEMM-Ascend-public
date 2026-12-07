@@ -2,7 +2,7 @@
 
 执行下面 **7 个固定用例**，检查迁移后的功能是否可用。每例只热身 1 轮、校验并记录 1 轮，不加 `--matrix`，不扫 BS、hidden 或 jetty 配比，也不比较带宽。
 
-代码位于 `WUHUastronaut/DeepGEMM-Ascend-public` 的 `codex/migrate-comm-scenarios` 分支。功能代码提交为 `dbfd3f548ab93aabdbceda2f41bdfe9c525acc2e`；使用包含本说明的后续提交也可以。最新编译和运行进度见 [验证记录](VALIDATION_CN.md)。
+代码位于 `WUHUastronaut/DeepGEMM-Ascend-public` 的 `codex/migrate-comm-scenarios` 分支。合入 PR #1 的 `526ad17` 已完成七项基础验证；本次补齐场景后还需重新验证 READ 和新增配置。具体边界见 [验证记录](VALIDATION_CN.md)。
 
 ## 1. 准备代码和构建
 
@@ -113,6 +113,7 @@ run64 F03 --suite paced --plane clos_fullmesh \
 ```bash
 run64 F04 --suite paced --plane clos_fullmesh \
   --bs 256 --direction read --dtype fp8_scale --builder simt --pack 4 \
+  --sge-layout discrete \
   --mode group32p_nodrain --pause-us 10 --wait-stages 1 --jetties 48_16
 ```
 
@@ -149,6 +150,7 @@ run64 F06 --suite probe --plane clos_only \
 ```bash
 run64 F07 --suite controls --plane clos_only \
   --bs 32 --direction write --dtype bf16 --builder simd --pack 3 \
+  --sge-layout discrete \
   --scope expert_peer --layout pre_aggregated --jetties native
 ```
 

@@ -2,12 +2,21 @@
 """List, inspect or execute communication workloads using DeepGEMM's native backend."""
 import argparse
 from dataclasses import asdict, replace
+from itertools import product
 import json
 import os
 from pathlib import Path
 import statistics
 
-from cases import COPY, JETTIES, Case, describe, matrix, plans
+from cases import COPY, Case, describe, jetty_counts, matrix, plans
+
+
+def jetty_arg(value):
+    try:
+        jetty_counts(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    return value.replace(':', '_')
 
 
 def parser():
@@ -17,7 +26,8 @@ def parser():
     action.add_argument('--plan', action='store_true', help='emit one rank operation table on CPU')
     action.add_argument('--run', action='store_true', help='execute with torchrun on Ascend950')
     p.add_argument('--suite', choices=('bandwidth', 'controls', 'grouped', 'paced', 'probe'), default='bandwidth')
-    p.add_argument('--world', type=int, choices=(8, 64), default=64)
+    p.add_argument('--world', type=int, default=64)
+    p.add_argument('--local-world', type=int, default=8, help='ranks per host; variable only for probe')
     p.add_argument('--matrix', action='store_true', help='execute all selected cases in a suite')
     p.add_argument('--bs', type=int, choices=(32, 64, 128, 256, 512, 1024))
     p.add_argument('--hidden', type=int, default=5120)
@@ -27,13 +37,16 @@ def parser():
     p.add_argument('--mode', choices=('flat64p', 'group32p', 'group32p_nodrain'))
     p.add_argument('--pack', type=int, choices=range(1, 5))
     p.add_argument('--batch', type=int, choices=(4, 8, 16, 32))
-    p.add_argument('--pause-us', type=int)
-    p.add_argument('--wait-stages', type=int)
+    p.add_argument('--pause-us', type=int, nargs='+')
+    p.add_argument('--wait-stages', type=int, nargs='+')
     p.add_argument('--scope', choices=('peer', 'expert_peer'))
     p.add_argument('--layout', choices=('direct', 'pre_aggregated'))
     p.add_argument('--builder', choices=('single', 'simt', 'simd'))
     p.add_argument('--probe', choices=('normal', 'wrap'))
-    p.add_argument('--jetties', choices=('native', '48_16', '24_24', '16_16', '16_8', '8_8', '16_0'), default='native')
+    p.add_argument('--jetties', type=jetty_arg, nargs='+', default=['native'], help='native or SIX:TWO; accepts named SIX_TWO layouts')
+    p.add_argument('--sge-layout', choices=('auto', 'contiguous', 'discrete'), nargs='+', default=['auto'])
+    p.add_argument('--read-working-set-mib', type=int, nargs='+',
+                   help='READ source target: matrix defaults to 128 MiB, single cases to 0 (one slot)')
     p.add_argument('--rank', type=int, default=0, help='CPU plan rank; torchrun owns runtime ranks')
     p.add_argument('--warmup', type=int, default=10)
     p.add_argument('--samples', type=int, default=10)
@@ -45,27 +58,46 @@ def selected(args):
     filters = {name: getattr(args, name) for name in (
         'bs', 'direction', 'dtype', 'plane', 'mode', 'pack', 'batch', 'scope', 'layout', 'builder', 'probe')
         if getattr(args, name) is not None}
-    overrides = dict(hidden=args.hidden, jetties=args.jetties)
-    for name in ('pause_us', 'wait_stages'):
+    axes = dict(jetties=args.jetties, sge_layout=args.sge_layout)
+    for name in ('pause_us', 'wait_stages', 'read_working_set_mib'):
         if getattr(args, name) is not None:
-            overrides[name] = getattr(args, name)
+            axes[name] = getattr(args, name)
+    # The source paced runner used single-SGE only; allow the native builders
+    # as explicit selections without filtering away its entire matrix.
+    if args.suite == 'paced' and 'builder' in filters:
+        axes['builder'] = [filters.pop('builder')]
+    choices = [dict(zip(axes, values), hidden=args.hidden) for values in product(*axes.values())]
     if args.list or args.matrix:
-        for case in matrix(args.suite, args.world):
+        seen = set()
+        for case in matrix(args.suite, args.world, args.local_world):
             if all(getattr(case, k) == v for k, v in filters.items()):
-                yield replace(case, **overrides)
+                for overrides in choices:
+                    candidate = replace(case, local_world=args.local_world, **overrides)
+                    if candidate.read_working_set_mib and candidate.direction != 'read':
+                        continue
+                    if candidate.sge_layout == 'discrete' and candidate.builder == 'single':
+                        continue
+                    # Merged groups cannot wait past the end of their phase.
+                    limit = candidate.stages // 2 if candidate.mode == 'group32p' else candidate.stages
+                    if candidate.suite == 'paced' and candidate.wait_stages >= limit:
+                        continue
+                    if candidate not in seen:
+                        seen.add(candidate)
+                        yield candidate
     else:
-        defaults = dict(suite=args.suite, world=args.world,
+        defaults = dict(suite=args.suite, world=args.world, local_world=args.local_world,
                         plane='fullmesh_only' if args.world == 8 else 'clos_fullmesh')
         if args.suite == 'paced':
             defaults.update(scope='peer', pause_us=10)
         if args.suite == 'probe':
             defaults.update(builder='simt', probe='normal',
-                            plane='fullmesh_only' if args.world == 8 else 'clos_only')
+                            plane='fullmesh_only' if args.world <= args.local_world else 'clos_only')
         if args.suite == 'controls':
             defaults.update(plane='clos_only')
         if args.direction == 'read' and args.dtype is None:
             defaults.update(dtype='fp8_scale')
-        yield Case(**(defaults | filters | overrides))
+        for overrides in choices:
+            yield Case(**(defaults | filters | overrides))
 
 
 def run_case(c, args, group):
@@ -76,8 +108,8 @@ def run_case(c, args, group):
     from deep_gemm.mega.timer import CYCLES_PER_US
 
     rank, world = dist.get_rank(), dist.get_world_size()
-    if world != c.world or int(os.environ['LOCAL_WORLD_SIZE']) != 8:
-        raise ValueError('run with eight ranks per host and the selected world size')
+    if world != c.world or int(os.environ['LOCAL_WORLD_SIZE']) != c.local_world:
+        raise ValueError('torchrun world/local world must match the selected topology')
     all_plans = plans(c)
     plan = all_plans[rank]
     device = torch.device('npu', torch.npu.current_device())
@@ -85,20 +117,22 @@ def run_case(c, args, group):
     handle = _C.SymmBuffer(rank, world, name, plan['region_bytes'])
     force_urma = c.suite == 'probe'
     use_urma = c.plane != 'fullmesh_only' or force_urma
-    hosts = [] if force_urma and c.plane == 'fullmesh_only' else [r // 8 for r in range(world)]
+    hosts = [] if force_urma and c.plane == 'fullmesh_only' else [r // c.local_world for r in range(world)]
     created_channels = None
     if use_urma:
-        six, two = (0, 0) if c.jetties == 'native' else JETTIES[c.jetties]
+        six, two = jetty_counts(c.jetties)
         created_channels = _C._prepare_comm_scenario(handle, hosts, six, two)
     trace = torch.full((c.owner_count, 10), -1, dtype=torch.int64, device=device)
-    ops = torch.tensor(plan['operations'], dtype=torch.int64, device=device)
+    base_ops = torch.tensor(plan['operations'], dtype=torch.int64, device=device)
+    ops = base_ops.clone()
+    copy_offsets = (base_ops[:, 0] == COPY).to(torch.int64)[:, None]
     bounds = torch.tensor(plan['bounds'], dtype=torch.int64, device=device)
     align = ClockAlign(group, lead_us=1000000)
     words_per_row = c.row_bytes // 4
     src_words = len(plan['source_ids']) * words_per_row
     recv_start = plan['source_rows'] * words_per_row
     recv_words = len(plan['receive_ids']) * words_per_row
-    words = handle.buffer.view(torch.int32)
+    slots = handle.buffer.view(torch.int32).view(plan['slots'], plan['slot_bytes'] // 4)
 
     def pattern(ids, epoch):
         # Encode route, word position and epoch so stale/cross-peer/partial writes fail.
@@ -108,10 +142,22 @@ def run_case(c, args, group):
         return torch.where(rows < 0, -1, value).flatten()
 
     durations = []
+    if plan['slots'] > 1:
+        # Initialize the full source working set before timing, so preparation
+        # does not bring the next remote source slot back into cache each round.
+        slots.fill_(-1)
+        slot_epochs = torch.arange(1, plan['slots'] + 1, dtype=torch.int64, device=device)[:, None, None]
+        slots[:, :src_words].copy_(pattern(plan['source_ids'], slot_epochs).view(plan['slots'], src_words))
     for iteration in range(args.warmup + args.samples):
-        epoch = iteration + 1
-        words.fill_(-1)
-        words[:src_words].copy_(pattern(plan['source_ids'], epoch))
+        slot = iteration % plan['slots']
+        words = slots[slot]
+        epoch = slot + 1 if plan['slots'] > 1 else iteration + 1
+        if plan['slots'] > 1:
+            words[recv_start:].fill_(-1)
+            ops[:, 2:4].copy_(base_ops[:, 2:4] + copy_offsets * (slot * plan['slot_bytes']))
+        else:
+            words.fill_(-1)
+            words[:src_words].copy_(pattern(plan['source_ids'], epoch))
         torch.npu.synchronize()
         dist.barrier(group)
         start, stop = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
@@ -119,7 +165,7 @@ def run_case(c, args, group):
         def launch():
             _C._run_comm_scenario(handle, ops, bounds, rank, c.direction == 'read', use_urma,
                                   c.pause_us * CYCLES_PER_US, c.row_bytes,
-                                  -1 if c.jetties == 'native' else JETTIES[c.jetties][0],
+                                  -1 if c.jetties == 'native' else jetty_counts(c.jetties)[0],
                                   ('single', 'simt', 'simd').index(c.builder), force_urma, trace)
 
         if iteration < args.warmup:
@@ -166,10 +212,14 @@ def run_case(c, args, group):
                         word = int(bad[0].item())
                         row = word // words_per_row
                         route = ids[row]
-                        sender = route % 64 if route >= 0 else None
+                        sender = (route % 64 if c.direction == 'write' else route // (c.bs * 6)) if route >= 0 else None
+                        if c.suite == 'probe' and route >= 0:
+                            sender = route // 4
+                        elif c.layout == 'pre_aggregated' and c.direction == 'read' and route >= 0:
+                            sender = sender // 8 * 8 + (rank + sender // 8) % 8
                         region.update(first_word=word, row=row, route=route, sender_rank=sender,
                                       plane=('guard' if route < 0 else
-                                             'fullmesh' if sender // 8 == rank // 8 else 'clos'),
+                                             'fullmesh' if sender // c.local_world == rank // c.local_world else 'clos'),
                                       expected=int(expected_cpu[word].item()), actual=int(actual_cpu[word].item()))
                     detail['regions'].append(region)
             print('COMM_MISMATCH ' + json.dumps(detail), flush=True)
@@ -183,12 +233,13 @@ def run_case(c, args, group):
     for actor, item in enumerate(all_plans):
         for opcode, peer, _, _, count, _ in item['operations']:
             if opcode == COPY:
-                totals['fullmesh' if actor // 8 == peer // 8 else 'clos'] += count
+                totals['fullmesh' if actor // c.local_world == peer // c.local_world else 'clos'] += count
     totals['total'] = totals['clos'] + totals['fullmesh']
     slowest = [max(values) for values in zip(*rank_us)]
     return dict(case=asdict(c), status='passed', backend=f'native_urma_{c.direction}+mte' if use_urma else 'native_mte',
                 channel_policy=('native_combine_lane_6_2_rank_staggered' if c.jetties == 'native' else c.jetties) if use_urma else None,
                 created_channels=created_channels, queue_trace=trace.cpu().tolist(),
+                source_slots=plan['slots'], read_source_bytes=plan['read_source_bytes'],
                 warmup=args.warmup, samples=args.samples, rank_us=rank_us,
                 slowest_rank_us=dict(min=min(slowest), median=statistics.median(slowest), max=max(slowest)),
                 payload_bytes=totals, bandwidth_gb_s_per_rank={
@@ -201,6 +252,8 @@ def main():
     chosen = list(dict.fromkeys(selected(args)))
     if not chosen:
         p.error('no cases match the selection')
+    if not args.list and not args.matrix and len(chosen) != 1:
+        p.error('multiple configurations require --matrix')
     if args.warmup < 1 or args.samples < 1:
         p.error('warmup and samples must be positive')
     try:
