@@ -225,7 +225,7 @@ struct Weights {
 };
 
 struct RetiredState {
-    uint64_t epoch, num_experts, metadata_end, reserved;
+    uint64_t epoch, num_experts, metadata_end, prev_tokens;
 };
 
 // GM workspace layout; all offsets are relative to the allocation base
@@ -315,10 +315,9 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route (0xFF sentinel-initialized); shared output stays separate
-    Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk) * config.num_max_tokens_per_rank * config.hidden,
-        kNumBufferAlignmentBytes};
+    // Two alternating BF16 banks per route (epoch & 1 active, inactive bank reset in idle AIV1 polls); shared output stays separate
+    const uint64_t combine_bank_elems = static_cast<uint64_t>(config.num_topk) * config.num_max_tokens_per_rank * config.hidden;
+    Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
     Buffer<bf16_t> shared_output{
         next_offset, config.num_shared_experts > 0 ? static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.hidden : 0,
         kNumBufferAlignmentBytes};
@@ -329,6 +328,8 @@ public:
     // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
     Buffer<uint32_t> token_dst_metadata{
         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
+    // Number of AIV1 cores whose outgoing combine pushes and inactive-bank sentinel resets have retired
+    Buffer<uint32_t, kL2SectorBytes> combine_push_done{next_offset, 1};
 
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 

@@ -175,25 +175,33 @@ __simd_vf__ inline void vf_check_sentinel(__ubuf__ bfloat16_t* row, uint32_t num
     constexpr uint32_t kVec = sizeof(vector_uint16_t) / sizeof(uint16_t);
     const auto mask = asc_create_mask_b16(PAT_ALL);
     auto ptr = reinterpret_cast<__ubuf__ uint16_t*>(row);
-    vector_uint16_t acc0, acc1;
+    vector_uint16_t acc0, acc1, acc2, acc3;
     asc_loadalign_postupdate(acc0, ptr, kVec);
     uint32_t ch = kVec;
-    if (ch < num_channels) {
+    if (num_channels >= 4 * kVec) {
         asc_loadalign_postupdate(acc1, ptr, kVec);
-        ch += kVec;
-        for (; ch + kVec < num_channels; ch += 2 * kVec) {
-            vector_uint16_t v0, v1;
+        asc_loadalign_postupdate(acc2, ptr, kVec);
+        asc_loadalign_postupdate(acc3, ptr, kVec);
+        ch = 4 * kVec;
+        for (; ch + 3 * kVec < num_channels; ch += 4 * kVec) {
+            vector_uint16_t v0, v1, v2, v3;
             asc_loadalign_postupdate(v0, ptr, kVec);
             asc_loadalign_postupdate(v1, ptr, kVec);
+            asc_loadalign_postupdate(v2, ptr, kVec);
+            asc_loadalign_postupdate(v3, ptr, kVec);
             asc_max(acc0, acc0, v0, mask);
             asc_max(acc1, acc1, v1, mask);
-        }
-        if (ch < num_channels) {
-            vector_uint16_t v0;
-            asc_loadalign_postupdate(v0, ptr, kVec);
-            asc_max(acc0, acc0, v0, mask);
+            asc_max(acc2, acc2, v2, mask);
+            asc_max(acc3, acc3, v3, mask);
         }
         asc_max(acc0, acc0, acc1, mask);
+        asc_max(acc2, acc2, acc3, mask);
+        asc_max(acc0, acc0, acc2, mask);
+    }
+    for (; ch < num_channels; ch += kVec) {
+        vector_uint16_t v0;
+        asc_loadalign_postupdate(v0, ptr, kVec);
+        asc_max(acc0, acc0, v0, mask);
     }
     asc_reduce_max(acc0, acc0, mask);
     asc_storealign_1st(status, acc0, static_cast<int32_t>(status_idx));

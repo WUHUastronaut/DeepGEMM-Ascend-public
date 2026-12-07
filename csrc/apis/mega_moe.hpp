@@ -145,9 +145,9 @@ static auto get_symm_buffer_size_for_mega_moe(
             {num_ring_tokens * (intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16);
         auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
-        // Initialize routed combine slots to 0xFF (BF16 0xFFFF sentinel) before peer writes begin
+        // Initialize both routed combine banks to 0xFF (BF16 0xFFFF sentinel) before peer writes begin
         slice_buffer(buffer, workspace.combine_input.offset,
-            {static_cast<int64_t>(config.num_topk) * num_tokens * hidden * static_cast<int64_t>(sizeof(uint16_t))},
+            {static_cast<int64_t>(2 * workspace.combine_bank_elems * sizeof(uint16_t))},
             torch::kInt8).fill_(-1);
         return std::make_tuple(x, x_sf, topk_idx, topk_weights,
                                x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
