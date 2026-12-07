@@ -21,6 +21,7 @@
 #include "../jit/jit.hpp"
 #include "../jit_kernels/mega_moe.hpp"
 #include "../jit_kernels/clock_align.hpp"
+#include "../jit_kernels/comm_scenarios.hpp"
 
 namespace deep_gemm::mega_moe {
 
@@ -290,6 +291,27 @@ static void register_apis(py::module_& m) {
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
+    // Private workload entry for tests/comm_scenarios; reuse the existing buffer lease.
+    m.def("_run_comm_scenario", [](const SymmBuffer& handle, const torch::Tensor& operations,
+                                    const torch::Tensor& bounds, uint32_t rank, bool read,
+                                    bool use_urma, uint64_t pause_cycles) {
+        const auto world = handle.buffer_ptrs.size();
+        TORCH_CHECK((world == 8 or world == 64) and rank < world and
+                    reinterpret_cast<uintptr_t>(handle.buffer.data_ptr()) ==
+                        static_cast<uint64_t>(handle.buffer_ptrs[rank]), "invalid scenario rank/world");
+        TORCH_CHECK(not (read and use_urma), "native Jetty does not support READ");
+        TORCH_CHECK(not use_urma or handle.allocation->urma != nullptr, "prepare native URMA first");
+        TORCH_CHECK(operations.device() == handle.buffer.device() and operations.is_contiguous() and
+                    operations.scalar_type() == torch::kInt64 and operations.dim() == 2 and operations.size(1) == 6,
+                    "expected an int64 [operations, 6] device table");
+        TORCH_CHECK(bounds.device() == handle.buffer.device() and bounds.is_contiguous() and
+                    bounds.scalar_type() == torch::kInt64 and bounds.dim() == 1 and
+                    bounds.numel() == kNumAICores + 1, "expected one operation interval per native owner");
+        const c10::DeviceGuard guard(handle.buffer.device());
+        comm_scenarios::launch(handle.buffer.data_ptr(), handle.buffer_offsets.data_ptr<int64_t>(),
+            use_urma ? handle.allocation->urma->device_channels : nullptr,
+            operations.data_ptr<int64_t>(), bounds.data_ptr<int64_t>(), rank, world, read, pause_cycles);
+    });
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
     m.attr("_clock_align_samples") = clock_align::kSamples;
     m.def("_clock_align_warmup", [] {
