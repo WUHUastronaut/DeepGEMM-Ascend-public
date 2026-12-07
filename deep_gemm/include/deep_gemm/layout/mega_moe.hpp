@@ -32,6 +32,7 @@ constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
+constexpr uint64_t kFastSrcMetadataBankElems = static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert;
 // Unwritten routed combine slots hold BF16 -NaN (0xFFFF), never produced by valid GEMM outputs
 constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
 constexpr uint32_t kCombineSentinelU32 = 0xffffffffu;
@@ -258,15 +259,12 @@ public:
     Buffer<uint64_t, kL2SectorBytes> dispatch_epoch{next_offset, 1};
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
-    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero
-    Buffer<uint32_t> expert_recv_count{next_offset, kNumMaxExperts};
+    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero.
+    // Double-buffered by (epoch & 1) in URMA sentinel mode so metadata_reusable=true stays race-free without end alignment.
+    Buffer<uint32_t> expert_recv_count{next_offset, 2 * kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
-    Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
+    Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
-    // Number of AIV0/AIV1 cores whose inactive-bank resets and dispatch/combine submissions have retired (fixed offset across payload layouts)
-    Buffer<uint32_t, kL2SectorBytes> combine_push_done{next_offset, 1};
-    // Monotonic epoch published once all 72 AIVs finish inactive-bank reset + dispatch pull + URMA submit (before combine_reduce)
-    Buffer<uint64_t, kL2SectorBytes> sentinel_ready_epoch{next_offset, 1};
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};

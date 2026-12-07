@@ -155,6 +155,18 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
     const uint32_t thread_idx = threadIdx.x;
 
+#if DEEP_GEMM_COMBINE_URMA
+    alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
+    if constexpr (kLowLatency) {
+        if (thread_idx == 0)
+            ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
+        asc_syncthreads();
+    }
+    const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
+#else
+    constexpr uint64_t meta_bank = 0ull;
+#endif
+
     if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
         const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
@@ -179,21 +191,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             next_epoch = previous.epoch + 1;
             const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
-#if DEEP_GEMM_COMBINE_URMA
-            // In URMA sentinel mode (no AIV_FINAL_CROSS_RANK_WAIT), ensure each peer has retired prior metadata reads
-            // and inactive-bank resets before sending next epoch's counts. With shared experts, sentinel_ready_epoch is
-            // published BEFORE peer combine_reduce & AIC cleanup (avoiding ~25 us straggler tail wait on BS=1024).
-            const bool need_peer_epoch_wait = not metadata_reusable or kLowLatency;
-            const bool use_early_ready_epoch = kLowLatency and metadata_reusable and kConfig.num_shared_experts > 0;
-#else
-            const bool need_peer_epoch_wait = not metadata_reusable;
-            const bool use_early_ready_epoch = false;
-#endif
-            for (uint32_t peer_idx = dst_rank_begin + thread_idx; need_peer_epoch_wait and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
+            // In URMA sentinel mode, expert_recv_count, fast_src_metadata, and combine_input are all double-buffered by
+            // (epoch & 1), so steady-state metadata_reusable=true needs zero cross-rank peer-epoch polling.
+            for (uint32_t peer_idx = dst_rank_begin + thread_idx; not metadata_reusable and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
                 const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, ub_offsets);
-                const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(
-                    use_early_ready_epoch ? kWorkspace.sentinel_ready_epoch.get_ptr(peer_base)
-                                          : &kWorkspace.retired.get_ptr(peer_base)->epoch);
+                const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(peer_base)->epoch);
                 DG_SIMT_WAIT_UNTIL(*peer_epoch_ptr >= next_epoch - 1,
                     __asc_simt_vf::printf("MegaMoE prior retirement timeout: rank=%u core=%u peer=%u expected=%llu current=%llu\n",
                                           rank_idx, core_idx, peer_idx, next_epoch - 1, *peer_epoch_ptr));
@@ -224,7 +226,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {
                 const auto remote_base = layout::SymBuffer::map(buffer, expert_idx / kNumExpertsPerRank, ub_offsets);
-                asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base, kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)), layout::kCountArrivalBit | ub_expert_send_count[expert_idx]);
+                asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base,
+                    meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)),
+                    layout::kCountArrivalBit | ub_expert_send_count[expert_idx]);
             }
         };
         if constexpr (kLowLatency)
@@ -247,8 +251,13 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
-                asc_stcg((kLowLatency ? kWorkspace.fast_src_metadata : kWorkspace.src_token_metadata).get_ptr(
-                    remote_base, kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, kLowLatency ? layout::kNumFastSrcSlotsPerExpert : 0)),
+                const auto dst_meta_ptr = kLowLatency
+                    ? kWorkspace.fast_src_metadata.get_ptr(remote_base,
+                        meta_bank * layout::kFastSrcMetadataBankElems +
+                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, layout::kNumFastSrcSlotsPerExpert))
+                    : kWorkspace.src_token_metadata.get_ptr(remote_base,
+                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0));
+                asc_stcg(dst_meta_ptr,
                     (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
             }
         }
@@ -273,7 +282,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             uint32_t prefix = 0;
             if (src_rank_idx < kConfig.num_ranks) {
                 const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
-                    kWorkspace.expert_recv_count.get_ptr(buffer, kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
+                    kWorkspace.expert_recv_count.get_ptr(buffer,
+                        meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
                 DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
                     __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
                 *recv_count_ptr = 0;
