@@ -1202,8 +1202,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             asc_store_dev(kWorkspace.progress.blocks.get_ptr(buffer, stage_idx * kWorkspace.num_max_progress_blocks * layout::kNumProgressShards + counter_idx), uint32_t{0});
     asc_store_dev(kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx), uint32_t{0});
     asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), uint8_t{0});
-    for (uint32_t peer_idx = core_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAICores)
-        asc_store_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});
+    if constexpr (not kSentinel) {
+        for (uint32_t peer_idx = core_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAICores)
+            asc_store_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});
+    }
     if (core_idx == 0) {
         asc_store_dev(routed_m_block_count_ptr, uint32_t{0});
         asc_store_dev(kWorkspace.combine_push_done.get_ptr(buffer), uint32_t{0});
@@ -2032,22 +2034,41 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Final URMA CQE retirement is deferred to the next invocation's jetty init / pre-kDispatched barrier.
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
-    if constexpr (kConfig.num_shared_experts > 0) {
-        // Publish sentinel_ready_epoch once all 72 AIVs finish inactive-bank reset + dispatch pull + URMA submit,
-        // BEFORE combine_reduce and AIC cleanup (~25 us earlier than retired->epoch on BS=1024).
-        asc_sync_data_barrier(DSB_DDR);
-        const auto push_done_ptr = kWorkspace.combine_push_done.get_ptr(buffer);
-        asc_atomic_add(push_done_ptr, uint32_t{1});
-        asc_sync_data_barrier(DSB_DDR);
-        if (asc_load_dev(push_done_ptr) == kNumAIVs)
-            asc_store_dev(kWorkspace.sentinel_ready_epoch.get_ptr(buffer), current_epoch);
-    }
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         while (epi.phase != sched::BlockPhase::kDone and
                (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
             advance_epilogue(true);
         return epi.phase == sched::BlockPhase::kDone;
     });
+    // Lightweight post-reduce global phase alignment:
+    // Preserves Sentinel's early overlapped combine_reduce while locking all 64 ranks' epoch exit
+    // so V5 Lag D1/C1/D2/C2 stays phase-aligned and metadata_reusable=true is safe on the next call.
+    asc_sync_data_barrier(DSB_DDR);
+    asc_sync_inter_arrive(PIPE_MTE2, kCombinePushRetiredID);
+    asc_sync_inter_wait(PIPE_S, kCombinePushRetiredID);
+    const auto local_prefix_base = kWorkspace.combine_ready_prefix.get_ptr(buffer, rank_idx);
+    for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores) {
+        const uint32_t peer_idx = (rank_idx + step_idx) % kConfig.num_ranks;
+        const int64_t peer_offset = asc_load_dev(sym_buffer.offsets + peer_idx);
+        const auto remote_prefix = __builtin_bit_cast(__gm__ uint64_t*,
+            __builtin_bit_cast(uint64_t, local_prefix_base) + peer_offset);
+        asc_store_dev(remote_prefix, current_epoch);
+    }
+    asc_sync_data_barrier(DSB_DDR);
+    timer.start(AIV_FINAL_CROSS_RANK_WAIT);
+    for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores) {
+        const uint32_t peer_idx = (rank_idx + step_idx) % kConfig.num_ranks;
+        const auto peer_prefix_ptr = kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx);
+        comm::wait_until([&]() __aicore__ {
+            if (asc_load_dev(peer_prefix_ptr) >= current_epoch)
+                return true;
+            comm::backoff();
+            return false;
+        }, [&]() __aicore__ {
+            comm::print_peer_timeout(rank_idx, 2 * core_idx + 1, peer_idx, asc_load_dev(peer_prefix_ptr), true);
+        });
+    }
+    timer.end(AIV_FINAL_CROSS_RANK_WAIT);
 #else
     if constexpr (kLowLatency) {
         if constexpr (not kRMSNorm)
@@ -2232,11 +2253,6 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                 wait<PIPE_MTE3, PIPE_S>(kCommDone);
                 asc_sync_data_barrier(DSB_DDR);
             }
-            const auto push_done_ptr = kWorkspace.combine_push_done.get_ptr(buffer);
-            asc_atomic_add(push_done_ptr, uint32_t{1});
-            asc_sync_data_barrier(DSB_DDR);
-            if (asc_load_dev(push_done_ptr) == kNumAIVs)
-                asc_store_dev(kWorkspace.sentinel_ready_epoch.get_ptr(buffer), current_epoch);
         }
 
         uint32_t phase0_blocks = 0;
@@ -2250,8 +2266,12 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
         combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer);
-        if constexpr (kLowLatency and not kSentinel)
+        if constexpr (kSentinel) {
+            asc_sync_inter_arrive(PIPE_MTE2, kCombinePushRetiredID);
+            asc_sync_inter_wait(PIPE_S, kCombinePushRetiredID);
+        } else if constexpr (kLowLatency) {
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
+        }
     } else {
         // AIV1: epilogue, communication, and early reduction
         aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, current_epoch, prev_tokens, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer

@@ -179,21 +179,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             next_epoch = previous.epoch + 1;
             const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
-#if DEEP_GEMM_COMBINE_URMA
-            // In URMA sentinel mode (no AIV_FINAL_CROSS_RANK_WAIT), ensure each peer has retired prior metadata reads
-            // and inactive-bank resets before sending next epoch's counts. With shared experts, sentinel_ready_epoch is
-            // published BEFORE peer combine_reduce & AIC cleanup (avoiding ~25 us straggler tail wait on BS=1024).
-            const bool need_peer_epoch_wait = not metadata_reusable or kLowLatency;
-            const bool use_early_ready_epoch = kLowLatency and metadata_reusable and kConfig.num_shared_experts > 0;
-#else
-            const bool need_peer_epoch_wait = not metadata_reusable;
-            const bool use_early_ready_epoch = false;
-#endif
-            for (uint32_t peer_idx = dst_rank_begin + thread_idx; need_peer_epoch_wait and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
+            for (uint32_t peer_idx = dst_rank_begin + thread_idx; not metadata_reusable and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
                 const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, ub_offsets);
-                const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(
-                    use_early_ready_epoch ? kWorkspace.sentinel_ready_epoch.get_ptr(peer_base)
-                                          : &kWorkspace.retired.get_ptr(peer_base)->epoch);
+                const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(peer_base)->epoch);
                 DG_SIMT_WAIT_UNTIL(*peer_epoch_ptr >= next_epoch - 1,
                     __asc_simt_vf::printf("MegaMoE prior retirement timeout: rank=%u core=%u peer=%u expected=%llu current=%llu\n",
                                           rank_idx, core_idx, peer_idx, next_epoch - 1, *peer_epoch_ptr));
