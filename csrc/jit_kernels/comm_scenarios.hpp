@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../jit/jit.hpp"
+#include <deep_gemm/testing/comm_scenarios_layout.hpp>
 
 namespace deep_gemm::comm_scenarios {
 
@@ -15,7 +16,8 @@ static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::comm_scenarios::run<{}, {}, {}>);
 }}
 )", world, read ? "true" : "false", builder), options);
-    jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = num_owners},
+    // SIMT UB pointers need an explicit window covering the test kernel's scratch regions.
+    jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = num_owners, .num_ubuf_bytes = kUBBytes},
                 buffer, offsets, channels, operations, bounds, rank, pause_cycles, row_bytes, six, num_owners, trace, force_urma);
 }
 
