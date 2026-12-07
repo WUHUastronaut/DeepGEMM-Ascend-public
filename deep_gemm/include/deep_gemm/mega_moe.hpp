@@ -1316,37 +1316,32 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;
-    const uint32_t initial_urma_completions = jetty_state->completions;
+    uint32_t num_nop_wqes = 0;
+    bool has_unsignaled = false;
+    assert(jetty_state->completed == jetty_state->completions);
     const auto retire_urma = [&]() __aicore__ {
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
                          [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
         jetty_state->start_head = jetty_state->head;
     };
-    // Drain any CQEs deferred from the previous invocation non-blockingly now; finish before routed Linear1/push.
-    bool prev_urma_retired = (jetty_state->completed == jetty_state->completions);
-    while (not prev_urma_retired) {
-        const uint32_t before = jetty_state->completed;
-        if (jetty.poll() == before)
-            break;
-        prev_urma_retired = (jetty_state->completed == jetty_state->completions);
-    }
-    if (prev_urma_retired)
-        jetty_state->start_head = jetty_state->head;
-    const auto ensure_prev_urma_retired = [&]() __aicore__ {
-        if (not prev_urma_retired) {
-            retire_urma();
-            prev_urma_retired = true;
-        }
-    };
-    const auto submit_urma = [&]() __aicore__ {
-        if (jetty.num_written_wqes == 0)
+    const auto submit_urma = [&](bool signal = false) __aicore__ {
+        if (jetty.num_written_wqes == 0 and (not signal or not has_unsignaled))
             return;
-        // 验证 V5 Lag 的多目标写回是否需要独立的 SQ completion 边界。
-        if (lag_enabled) {
-            jetty.append_checkpoint(jetty_state->head);
-            jetty.advance_checkpoint();
+        if (signal) {
+            // Single-batch V0 reuses last WRITE for CQE; V5 Lag or multi-batch unsignaled windows append one fencing NOP.
+            if (jetty.num_written_wqes > 0 and not lag_enabled and not has_unsignaled) {
+                jetty.checkpoint_last_write();
+            } else {
+                if (jetty.num_written_wqes == 0)
+                    jetty.begin_stage(jetty_state->head);
+                jetty.append_checkpoint(jetty_state->head);
+                jetty.advance_checkpoint();
+                if constexpr (kConfig.num_ranks > 1)
+                    ++ num_nop_wqes;
+            }
+            has_unsignaled = false;
         } else {
-            jetty.checkpoint_last_write();
+            has_unsignaled = true;
         }
         jetty.flush_stage();
         // 等 WQE DMA 完成，再敲 doorbell。单独的槽信用留给下一批 begin_stage。
@@ -1583,10 +1578,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         if (pull.m_idx_in_block >= pull.valid_m) {
             if (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 1) {
-#if DEEP_GEMM_COMBINE_URMA
-                // Ensure all 36 AIV1s retire prior-epoch URMA reads from routed.output before AIC can start routed Linear1/Linear2.
-                ensure_prev_urma_retired();
-#endif
                 const auto trace = timer.begin(AIV_DISPATCH_SYNC);
                 publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
                 timer.finish(AIV_DISPATCH_SYNC, trace);
@@ -1786,11 +1777,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_URMA
             if (jetty.has_peer(dst_rank_idx)) {
-                ensure_prev_urma_retired();
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
-                        jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth)
+                        jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
+                        submit_urma(true);
                         retire_urma();
+                    }
                     jetty.begin_stage(jetty_state->head);
                 }
                 const uint64_t dst_offset = kWorkspace.combine_input.offset +
@@ -1798,7 +1790,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
                                                   kConfig.hidden * sizeof(bfloat16_t));
                 if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
-                    submit_urma();
+                    submit_urma(false);
                 continue;
             }
 #endif
@@ -1830,7 +1822,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
                     buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks)) {
 #if DEEP_GEMM_COMBINE_URMA
-                submit_urma();
+                submit_urma(true);
                 retire_urma();
 #endif
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
@@ -1868,7 +1860,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     const auto drain_group = [&]() __aicore__ {
 #if DEEP_GEMM_COMBINE_URMA
-        submit_urma();
+        submit_urma(true);
         retire_urma();
 #endif
         // Dispatch 的 MTE2 读通过 MTE3 写入 ring。这里收完该核的 MTE3 和 URMA CQ。
@@ -2015,12 +2007,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
 #if DEEP_GEMM_COMBINE_URMA
-    ensure_prev_urma_retired();
-    submit_urma();
+    submit_urma(true);
     wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
-    uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head;
-    if (lag_enabled)
-        num_urma_rows -= jetty_state->completions - initial_urma_completions;
+    const uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head - num_nop_wqes;
     asc_store_dev(urma_rows + core_idx, num_urma_rows);
     // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
     while (epi.phase != sched::BlockPhase::kDone and
@@ -2029,7 +2018,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     if (epi.phase == sched::BlockPhase::kNone)
         advance_epilogue(true);
     // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, local pushes, WQEs) before combine_reduce reuses UB.
-    // Final URMA CQE retirement is deferred to the next invocation's jetty init / pre-kDispatched barrier.
+    // Final URMA CQE retirement overlaps with combine_reduce via register-resident DrainState and completes before exit.
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
     if constexpr (kConfig.num_shared_experts > 0) {
@@ -2042,12 +2031,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (asc_load_dev(push_done_ptr) == kNumAIVs)
             asc_store_dev(kWorkspace.sentinel_ready_epoch.get_ptr(buffer), current_epoch);
     }
+    auto urma_drain = urma::DrainState::capture(jetty_state);
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         while (epi.phase != sched::BlockPhase::kDone and
                (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
             advance_epilogue(true);
-        return epi.phase == sched::BlockPhase::kDone;
+        return epi.phase == sched::BlockPhase::kDone and urma_drain.poll_ready();
     });
+    asc_sync_data_barrier(DSB_DDR);
 #else
     if constexpr (kLowLatency) {
         if constexpr (not kRMSNorm)
