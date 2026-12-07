@@ -2,7 +2,7 @@
 
 执行下面 **7 个固定用例**，检查迁移后的功能是否可用。每例只热身 1 轮、校验并记录 1 轮，不加 `--matrix`，不扫 BS、hidden 或 jetty 配比，也不比较带宽。
 
-代码位于 `WUHUastronaut/DeepGEMM-Ascend-public` 的 `codex/migrate-comm-scenarios` 分支。功能代码提交为 `dbfd3f548ab93aabdbceda2f41bdfe9c525acc2e`；使用包含本说明的后续提交也可以。当前只通过本地 CPU 检查，尚未确认目标 CANN 编译和 NPU 执行。
+代码位于 `WUHUastronaut/DeepGEMM-Ascend-public` 的 `codex/migrate-comm-scenarios` 分支。功能代码提交为 `dbfd3f548ab93aabdbceda2f41bdfe9c525acc2e`；使用包含本说明的后续提交也可以。最新编译和运行进度见 [验证记录](VALIDATION_CN.md)。
 
 ## 1. 准备代码和构建
 
@@ -18,7 +18,9 @@ git submodule update --init --recursive
 git rev-parse HEAD
 ```
 
-加载该机器原有的 CANN 和 Python 环境，再从仓库根目录构建扩展：
+加载该机器原有的 CANN 和 Python 环境。Host 编译需要支持 `std::format` 的 C++20 编译器，以及 `elfutils/libdwfl.h` 开发头文件；本轮使用 GCC 14 和 elfutils 0.196 已完成构建。包导入还依赖 Ascend 版 TileLang，本轮工作环境使用 0.1.16。
+
+再从仓库根目录构建扩展：
 
 ```bash
 set -euo pipefail
