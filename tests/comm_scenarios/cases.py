@@ -8,7 +8,9 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 from itertools import product
 
-COPY, COMMIT, DRAIN, WAIT = range(4)
+COPY, COMMIT, DRAIN, WAIT, PAD_WRAP = range(5)
+JETTIES = {"48_16": (48, 16), "24_24": (24, 24), "16_16": (16, 16),
+           "16_8": (16, 8), "8_8": (8, 8), "16_0": (16, 0)}
 OWNERS = 32  # DeepGEMM kNumAICores, not TileXR's owner count.
 
 
@@ -40,18 +42,28 @@ class Case:
     def stages(self):
         return 6 * ((self.bs + 255) // 256)
 
+    @property
+    def owner_count(self):
+        return OWNERS if self.jetties == 'native' else sum(JETTIES[self.jetties]) + 7
+
+    @property
+    def scatter(self):
+        return self.builder != 'single'
+
     def unsupported(self):
-        if self.direction == 'read' and self.plane != 'fullmesh_only':
-            return 'native urma::Jetty has no READ operation'
-        if self.builder != 'single':
-            return 'native Jetty exposes contiguous single-SGE WRITE, not SIMT/SIMD SGL builders'
-        if self.jetties != 'native':
-            return 'native UrmaChannels owns its channel/lane layout; TileXR jetty ratios are not implemented'
-        if self.suite == 'probe':
-            return 'physical SQ-tail placement and discrete-SGE inspection are not exposed by the native API'
         return None
 
     def validate(self):
+        if self.jetties not in ('native', *JETTIES):
+            raise ValueError('unknown jetty allocation')
+        if self.builder not in ('single', 'simt', 'simd') or self.direction not in ('read', 'write'):
+            raise ValueError('unknown descriptor builder/direction')
+        if self.suite == 'probe' and self.plane not in ('fullmesh_only', 'clos_only'):
+            raise ValueError('probe requires fullmesh_only or clos_only')
+        if self.suite == 'probe' and self.probe == 'wrap' and self.pack == 1:
+            raise ValueError('wrap probe requires at least two SGEs')
+        if self.suite == 'probe' and self.builder == 'single':
+            raise ValueError('probe requires simt or simd SGE builder')
         if self.world not in (8, 64) or self.bs not in (32, 64, 128, 256, 512, 1024):
             raise ValueError('expected world 8/64 and BS 32/64/128/256/512/1024')
         if not 512 <= self.hidden <= 10240 or self.hidden % 512:
@@ -136,6 +148,8 @@ def placement(c):
 
 def plans(c):
     """Construct disjoint send/receive slots and all owner operation streams."""
+    if c.suite == "probe":
+        return probe_plans(c)
     edges = placement(c)
     outgoing, incoming = [[] for _ in range(c.world)], [[] for _ in range(c.world)]
     packets = [[] for _ in range(c.world)]
@@ -154,16 +168,34 @@ def plans(c):
                 peer, sender, dst + i, src + i)
             packets[actor].append((other, local, remote, n, stage))
             i += n
+    # Local SGE slots have a guard row between segments; the remote side remains contiguous.
+    source_stride = 2 if c.scatter and c.direction == 'write' else 1
+    receive_stride = 2 if c.scatter and c.direction == 'read' else 1
+    outgoing = [[v for route in ids for v in ((route, -1) if source_stride == 2 else (route,))] for ids in outgoing]
+    incoming = [[v for route in ids for v in ((route, -1) if receive_stride == 2 else (route,))] for ids in incoming]
     source_rows = max(map(len, outgoing))
     region_bytes = (source_rows + max(map(len, incoming))) * c.row_bytes
     result = []
     for rank, rank_packets in enumerate(packets):
-        owners = [[] for _ in range(OWNERS)]
+        owners = [[] for _ in range(c.owner_count)]
+        lane_sequence = [0, 0]
+        peer_sequence = defaultdict(int)
         for peer, local, remote, count, stage in rank_packets:
             phase = int(peer // 32 != rank // 32) if c.mode != 'flat64p' else 0
             if c.suite == 'paced' and c.mode != 'flat64p':
                 stage = phase * (c.stages // 2) + stage // 2
-            owners[peer % OWNERS].append((phase, stage, peer, local, remote, count))
+            owner = peer % OWNERS
+            if c.jetties != 'native':
+                six, two = JETTIES[c.jetties]
+                if peer // 8 == rank // 8:
+                    owner = six + two + (peer - rank - 1) % 8
+                else:
+                    seq = peer_sequence[peer]
+                    peer_sequence[peer] += 1
+                    lane = int(two > 0 and (seq + rank + peer // 8) % 4 == 0)
+                    owner = (six if lane else 0) + lane_sequence[lane] % (two if lane else six)
+                    lane_sequence[lane] += 1
+            owners[owner].append((phase, stage, peer, local, remote, count))
         operations, bounds = [], [0]
         for tasks in owners:
             tasks.sort(key=lambda t: (t[0], t[1], (t[2] - rank - 1) % c.world, t[3]))
@@ -202,13 +234,50 @@ def plans(c):
 
 
 def _copy(c, peer, local, remote, n, source_rows):
+    if c.scatter:
+        local *= 2
     if c.direction == 'write':
         remote += source_rows
     else:
         local += source_rows
-    return COPY, peer, local * c.row_bytes, remote * c.row_bytes, n * c.row_bytes, 0
+    return COPY, peer, local * c.row_bytes, remote * c.row_bytes, n * c.row_bytes, n if c.scatter else 0
 
 
 def describe(c):
     return dict(case=asdict(c), supported=c.unsupported() is None, reason=c.unsupported(),
                 row_bytes=c.row_bytes, stages=c.stages)
+
+
+def probe_plans(c):
+    """One CTP ring edge per rank; local SGE rows are separated by guard rows."""
+    c.validate()
+    stride = 1 if c.plane == 'fullmesh_only' else 8
+    local_rows = 2 * c.pack
+    source_rows = local_rows if c.direction == 'write' else c.pack
+    receive_rows = local_rows if c.direction == 'read' else c.pack
+    result = []
+    for rank in range(c.world):
+        # FullMesh rings stay within each host, CLOS rings connect matching local ranks.
+        peer = (rank // 8 * 8 + (rank + 1) % 8) if stride == 1 else (rank + stride) % c.world
+        sender = (rank // 8 * 8 + (rank - 1) % 8) if stride == 1 else (rank - stride) % c.world
+        if c.direction == 'read':
+            peer, sender = sender, sender
+        source = [rank * 4 + i for i in range(c.pack)]
+        incoming = [sender * 4 + i for i in range(c.pack)]
+        if c.direction == 'write':
+            source = [v for value in source for v in (value, -1)]
+        else:
+            incoming = [v for value in incoming for v in (value, -1)]
+        copy = (COPY, peer, 0 if c.direction == 'write' else source_rows * c.row_bytes,
+                source_rows * c.row_bytes if c.direction == 'write' else 0,
+                c.pack * c.row_bytes, c.pack)
+        ops = ([(PAD_WRAP, 0, 0, 0, 0, 0)] if c.probe == 'wrap' else []) + [copy, (COMMIT, 0, 0, 0, 0, 0), (DRAIN, 0, 0, 0, 0, 0)]
+        # Probe one owner to avoid empty-owner padding and isolate the SQ/CQ under test.
+        owner = 0
+        if c.jetties != 'native':
+            six, two = JETTIES[c.jetties]
+            owner = (six if two and rank % 4 == 0 else 0)
+        bounds = [0] * (owner + 1) + [len(ops)] * (c.owner_count - owner)
+        result.append(dict(operations=ops, bounds=bounds, source_ids=source, receive_ids=incoming,
+                           source_rows=source_rows, region_bytes=(source_rows + receive_rows) * c.row_bytes))
+    return result

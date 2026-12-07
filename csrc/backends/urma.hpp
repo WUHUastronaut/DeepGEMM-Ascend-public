@@ -34,10 +34,12 @@ struct UrmaChannels {
     std::vector<std::string> names;
     const std::vector<uint32_t> rank_hosts;
     void* device_channels = nullptr;
+    std::array<uint32_t, 2> owner_counts{};
+    std::array<uint32_t, 2> channel_counts{};
 
     UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
                  uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name,
-                 const std::vector<uint32_t>& rank_hosts): rank_hosts(rank_hosts) {
+                 const std::vector<uint32_t>& rank_hosts, uint32_t six = 0, uint32_t two = 0): rank_hosts(rank_hosts) {
         if (num_ranks == 1)
             return;
 
@@ -64,7 +66,11 @@ struct UrmaChannels {
         DG_HCOMM_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
         DJ_HOST_ASSERT(num_layers >= 2);
         const auto layer = layers[1];
-        const uint32_t num_lanes = urma::combine_num_lanes(num_ranks);
+        const bool custom = six + two != 0;
+        DJ_HOST_ASSERT(not custom or (six > 0 and six + two == num_jetties), "Invalid scenario jetty counts");
+        const uint32_t num_lanes = custom ? 2 : urma::combine_num_lanes(num_ranks);
+        owner_counts = custom ? std::array<uint32_t, 2>{six, two}
+                              : std::array<uint32_t, 2>{num_jetties, num_lanes == 2 ? num_jetties : 0};
         std::array<std::vector<CommLink>, urma::kCombineNumLanes> peers;
         std::vector<uint32_t> peer_ranks;
         for (uint32_t peer_idx = 0; peer_idx < num_ranks; ++ peer_idx) {
@@ -75,6 +81,7 @@ struct UrmaChannels {
             uint32_t num_links = 0;
             DG_HCOMM_CHECK(HcclRankGraphGetLinks(comm, layer, rank_idx, peer_idx, &links, &num_links));
             for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                if (owner_counts[lane] == 0) continue;
                 uint32_t link_idx = 0;
                 for (; link_idx < num_links; ++link_idx) {
                     if (links[link_idx].linkAttr.linkProtocol != COMM_PROTOCOL_UBC_CTP)
@@ -99,6 +106,7 @@ struct UrmaChannels {
         };
         std::vector<Bootstrap> local(num_lanes), remote;
         for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+            if (owner_counts[lane] == 0) continue;
             const auto& descriptor = peers[lane].front().srcEndpointDesc;
             for (const auto& peer: peers[lane]) {
                 DJ_HOST_ASSERT(peer.srcEndpointDesc.protocol == descriptor.protocol and
@@ -149,14 +157,21 @@ struct UrmaChannels {
         }
 
         const uint32_t num_peers = peer_ranks.size();
-        const uint32_t num_channels = std::max(num_jetties, num_peers);
-        // Paired peers must create matching channels; avoid allocating an unused full group
-        const uint32_t num_extra_channels = num_channels % num_peers;
-        DJ_HOST_ASSERT(num_ranks % 2 == 0 or num_extra_channels % 2 == 0);
-        const uint32_t num_groups = (num_channels + num_peers - 1) / num_peers;
-        names.resize(num_lanes * num_channels);
-        channels.resize(num_lanes * num_channels);
+        uint32_t total_channels = 0;
         for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+            channel_counts[lane] = owner_counts[lane] == 0 ? 0 : std::max(owner_counts[lane], num_peers);
+            total_channels += channel_counts[lane];
+        }
+        names.resize(total_channels);
+        channels.resize(total_channels);
+        uint32_t channel_offset = 0;
+        for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+            const uint32_t num_channels = channel_counts[lane];
+            if (num_channels == 0) continue;
+            // Paired ranks create symmetric peer groups, including a partial group.
+            const uint32_t num_extra_channels = num_channels % num_peers;
+            DJ_HOST_ASSERT(num_ranks % 2 == 0 or num_extra_channels % 2 == 0);
+            const uint32_t num_groups = (num_channels + num_peers - 1) / num_peers;
             std::vector<HcommChannelDesc> descs(num_channels);
             DG_HCOMM_CHECK(HcommChannelDescInit(descs.data(), num_channels));
             uint32_t channel_idx = 0;
@@ -176,7 +191,7 @@ struct UrmaChannels {
                                 continue;
                         }
                     }
-                    auto& name = names[lane * num_channels + channel_idx];
+                    auto& name = names[channel_offset + channel_idx];
                     name = buffer_name + "/" + std::to_string(std::min(rank_idx, peer_idx)) + "-" +
                            std::to_string(std::max(rank_idx, peer_idx)) + "/" + std::to_string(group_idx);
                     if (num_lanes > 1)
@@ -197,9 +212,9 @@ struct UrmaChannels {
             }
             DJ_HOST_ASSERT(channel_idx == num_channels);
             DG_HCOMM_CHECK(HcommChannelCreate(endpoints[lane], COMM_ENGINE_AIV, descs.data(), num_channels,
-                                             channels.data() + lane * num_channels));
+                                             channels.data() + channel_offset));
+            channel_offset += num_channels;
         }
-        const uint32_t total_channels = num_lanes * num_channels;
         std::vector<int32_t> statuses(total_channels, 1);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
         while (true) {
@@ -221,12 +236,16 @@ struct UrmaChannels {
         static_assert(sizeof(ChannelHandle) == sizeof(uint64_t));
         // Each lane retains the original owner SQ table followed by the peer table.
         std::vector<ChannelHandle> table(num_lanes * (num_jetties + num_ranks));
+        channel_offset = 0;
         for (uint32_t lane = 0; lane < num_lanes; ++lane) {
-            const auto lane_channels = channels.begin() + lane * num_channels;
+            if (channel_counts[lane] == 0) continue;
+            const auto lane_channels = channels.begin() + channel_offset;
+            channel_offset += channel_counts[lane];
             const auto lane_table = table.begin() + urma::combine_lane_table_offset(lane, num_jetties, num_ranks);
-            std::copy_n(lane_channels, num_jetties, lane_table);
-            std::set<ChannelHandle> owner_channels(lane_table, lane_table + num_jetties);
-            DJ_HOST_ASSERT(owner_channels.size() == num_jetties and owner_channels.count(ChannelHandle{}) == 0,
+            const auto owners_begin = lane_table + (custom and lane == 1 ? six : 0);
+            std::copy_n(lane_channels, owner_counts[lane], owners_begin);
+            std::set<ChannelHandle> owner_channels(owners_begin, owners_begin + owner_counts[lane]);
+            DJ_HOST_ASSERT(owner_channels.size() == owner_counts[lane] and owner_channels.count(ChannelHandle{}) == 0,
                            "Rank {} assigned invalid or duplicate Combine SQ owner channels", rank_idx);
             for (uint32_t peer_slot = 0; peer_slot < num_peers; ++ peer_slot) {
                 DJ_HOST_ASSERT(lane_channels[peer_slot] != ChannelHandle{},

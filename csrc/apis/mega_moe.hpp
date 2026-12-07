@@ -60,6 +60,7 @@ struct SymmBuffer {
     std::vector<int64_t> buffer_ptrs;
     std::shared_ptr<HCCLSymmetricBuffer> allocation;
     torch::Tensor combine_urma_rows;
+    std::unique_ptr<UrmaChannels> scenario_urma;
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
@@ -291,26 +292,43 @@ static void register_apis(py::module_& m) {
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
+    m.def("_prepare_comm_scenario", [](SymmBuffer& handle, const std::vector<uint32_t>& hosts,
+                                        uint32_t six, uint32_t two) {
+        TORCH_CHECK((six == 0 and two == 0) or (six > 0 and six + two <= 64), "invalid scenario jetty counts");
+        const c10::DeviceGuard guard(handle.buffer.device());
+        TORCH_CHECK(handle.scenario_urma == nullptr, "scenario channels already prepared");
+        handle.scenario_urma = handle.allocation->scenario_channels(hosts, six, two);
+        return std::vector<uint32_t>{handle.scenario_urma->channel_counts[0],
+                                     handle.scenario_urma->channel_counts[1]};
+    });
     // Private workload entry for tests/comm_scenarios; reuse the existing buffer lease.
     m.def("_run_comm_scenario", [](const SymmBuffer& handle, const torch::Tensor& operations,
                                     const torch::Tensor& bounds, uint32_t rank, bool read,
-                                    bool use_urma, uint64_t pause_cycles) {
+                                    bool use_urma, uint64_t pause_cycles, uint32_t row_bytes,
+                                    int32_t six, uint32_t builder, bool force_urma, const torch::Tensor& trace) {
         const auto world = handle.buffer_ptrs.size();
         TORCH_CHECK((world == 8 or world == 64) and rank < world and
                     reinterpret_cast<uintptr_t>(handle.buffer.data_ptr()) ==
                         static_cast<uint64_t>(handle.buffer_ptrs[rank]), "invalid scenario rank/world");
-        TORCH_CHECK(not (read and use_urma), "native Jetty does not support READ");
-        TORCH_CHECK(not use_urma or handle.allocation->urma != nullptr, "prepare native URMA first");
+        TORCH_CHECK(not use_urma or handle.scenario_urma != nullptr or handle.allocation->urma != nullptr, "prepare native URMA first");
         TORCH_CHECK(operations.device() == handle.buffer.device() and operations.is_contiguous() and
                     operations.scalar_type() == torch::kInt64 and operations.dim() == 2 and operations.size(1) == 6,
                     "expected an int64 [operations, 6] device table");
         TORCH_CHECK(bounds.device() == handle.buffer.device() and bounds.is_contiguous() and
                     bounds.scalar_type() == torch::kInt64 and bounds.dim() == 1 and
-                    bounds.numel() == kNumAICores + 1, "expected one operation interval per native owner");
+                    bounds.numel() >= 2 and bounds.numel() <= 72, "expected one operation interval per native owner");
         const c10::DeviceGuard guard(handle.buffer.device());
+        TORCH_CHECK(trace.device() == handle.buffer.device() and trace.is_contiguous() and
+                    trace.scalar_type() == torch::kInt64 and trace.dim() == 2 and
+                    trace.size(0) == bounds.numel() - 1 and trace.size(1) == 10,
+                    "expected int64 [owners, 10] trace");
+        TORCH_CHECK(builder <= 2 and row_bytes > 0 and row_bytes <= 20480 and row_bytes % 16 == 0,
+                    "invalid scenario descriptor configuration");
+        auto* channels = handle.scenario_urma ? handle.scenario_urma.get() : handle.allocation->urma.get();
         comm_scenarios::launch(handle.buffer.data_ptr(), handle.buffer_offsets.data_ptr<int64_t>(),
-            use_urma ? handle.allocation->urma->device_channels : nullptr,
-            operations.data_ptr<int64_t>(), bounds.data_ptr<int64_t>(), rank, world, read, pause_cycles);
+            use_urma ? channels->device_channels : nullptr,
+            operations.data_ptr<int64_t>(), bounds.data_ptr<int64_t>(), rank, world, read, pause_cycles, row_bytes, six,
+            static_cast<uint32_t>(bounds.numel() - 1), builder, force_urma, trace.data_ptr<int64_t>());
     });
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
     m.attr("_clock_align_samples") = clock_align::kSamples;

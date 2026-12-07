@@ -29,7 +29,7 @@ slot has one writer. READ plans pull from the source into the destination.
 | `controls` | CLOS peer versus expert-M-block/peer packing; direct versus node-gateway preaggregation |
 | `grouped` | Direct 64P versus own-32P-group then other group; BS 32/64/128/256/512; pack 1–4 |
 | `paced` | Direct 64P, grouped with intermediate CQ drain, grouped without intermediate CQ drain; BS 32–1024; BF16/FP8+scale; fixed arrival spacing and merged commits |
-| `probe` | Catalog of READ/WRITE, SIMT/SIMD and 1–4 SGE normal/wrap points; not executable with the current native API |
+| `probe` | Native CTP READ/WRITE, SIMT/SIMD, 1–4 discrete SGEs; normal and SQ/CQ wrap points |
 
 Each rank has six experts; expert M-blocks contain up to 256 rows. Staged workloads
 have `6 * ceil(BS / 256)` stages. Grouped pacing uses half the stages for each
@@ -45,24 +45,38 @@ The default one-case selection uses single-SGE WRITE, BS=256 and pack=1.
 
 ## Native capability mapping
 
-- Same-host traffic uses native MTE, including READ. Cross-host WRITE uses the
-  existing URMA Jetty. Cross-host READ is explicitly unsupported.
-- Packs are contiguous byte ranges in one native SGE. SIMT/SIMD multi-SGE WQE
-  builders, discrete-SGE validation and controlled physical SQ-tail probes are
-  catalogued as unsupported; they do not silently become single-SGE tests.
-- The native EP64 channel setup selects both six-port and two-port endpoints.
-  `combine_lane(core, rank, 64)` selects two-port for `core % 4 == rank % 4`,
-  otherwise six-port: 24/8 owners, staggered by rank. Reuse this policy without
-  copying TileXR's channel allocation. Old `--jetties 48_16`, `24_24`, `16_16`,
-  `16_8`, `8_8`, `16_0` are recognized but explicitly unsupported.
-- Native `prepare_combine_urma(rank_hosts)` supplies host identity. These workloads
-  require eight consecutive process-group ranks per host. POD `union_port_ids`
-  describes physical topology for fused MegaMoE scheduling; it is not a jetty
-  count parameter. The test's 32P ordering is constructed directly in its plan.
-- Each of the 32 native owners executes one operation stream. MTE retires copies
-  before reusing its scratch. Commit batching applies to URMA. This preserves
-  traffic and schedule intent; it does not reproduce TileXR's multi-jetty kernel
-  instruction sequence, queue count or performance.
+- Same-host workload traffic uses MTE; cross-host READ and WRITE use native
+  `urma::Jetty`. Probe mode forces CTP even for a same-host edge.
+- `--builder single` packs contiguous rows into one SGE. `simt` and `simd`
+  assemble 1–4 SGEs through their respective execution units. Their local rows
+  have guard rows between segments; the remote range is contiguous. Every
+  payload word and guard row is checked after retirement. READ scatters into
+  local rows; WRITE gathers from local rows.
+- `--jetties native` uses the existing rank-staggered `combine_lane` policy.
+  Explicit `48_16`, `24_24`, `16_16`, `16_8`, `8_8`, `16_0` select the counts of
+  active six-port/two-port SQ owners, plus seven MTE-only owners. Each network
+  owner has a distinct native channel. Endpoint creation, registration and
+  connection remain in `UrmaChannels`. It must also create peer channels, so
+  physical channel counts can exceed active owner counts; both counts are
+  reported rather than treating them as equal.
+- Per-peer traffic chooses six/two in a rank-staggered 3:1 sequence, then rotates
+  among that endpoint's owners; `16_0` sends all CLOS traffic through six-port.
+  This separates traffic ratio from SQ allocation ratio.
+- `rank_hosts` supplies host identity, requiring eight consecutive ranks per host.
+  Test channels have a separate lifetime and name from fused MegaMoE channels,
+  so changing test configurations does not reuse an incompatible pooled table.
+  POD `union_port_ids` remains the fused model's physical-topology input; it is
+  not a jetty count parameter.
+- `--suite probe --probe wrap` first advances CQ to its penultimate position,
+  aligns SQ with ordinary NOPs, then issues a checkpoint. The data WQE starts
+  at the last SQ BB and its completion crosses the CQ owner phase. The trace
+  records `[sq_depth, cq_depth, initial_head, initial_completed, wrap_head,
+  wrap_completed, final_head, final_completed, sq_tail, cq_tail]` per owner.
+  Only actual CTP owners emit queue positions. Padding is included in probe
+  timing, so wrap probes are correctness tests, not bandwidth comparisons.
+- Owners execute independent streams. MTE retires its scratch before reuse.
+  This preserves workload semantics without reproducing the old kernel's
+  instruction sequence or its performance.
 - Preaggregation is a traffic-placement control. It maps destinations to a host
   gateway; it does not time a packing/reduction operator.
 
@@ -92,10 +106,31 @@ Ten warmups precede ten measured rounds. Reuse native `ClockAlign` outside the
 ACL event interval. Every round seeds a new epoch, waits for all senders to
 complete, then checks every received word before buffer reuse. Rank 0 appends
 JSONL records with all rank times, plane bytes and per-rank bandwidth using the
-slowest rank of each round. Unsupported matrix entries are recorded as
-`unsupported`, never `passed`; explicitly running an unsupported case fails.
+slowest rank of each round. Invalid combinations fail before device initialization.
 
 CPU tests establish traffic construction and schedule semantics only. Native
 compilation and execution require the target toolchain and hardware; neither was
 available on the migration host. Migration provenance and scope are recorded in
 [the plan](../../docs/plans/2026-12-07-comm-scenarios.md).
+
+Additional examples:
+
+```bash
+# Single-case configuration arguments for the torchrun commands above:
+# Cross-host READ, SIMD SGL and explicit endpoint owner counts
+# --run --direction read --builder simd --pack 4 --jetties 16_8
+# Same-host CTP wrap probe
+# --run --suite probe --world 8 --plane fullmesh_only --builder simt --pack 4 --probe wrap
+```
+
+## Compile without occupying an NPU
+
+```bash
+python tests/comm_scenarios/compile.py --sdk "$ASCEND_HOME_PATH" --output /tmp/comm-compile
+```
+
+This runs CPU tests and compiles all twelve world/direction/builder kernel
+variants. It never imports `torch_npu`, initializes a device, creates a
+communicator, or launches a kernel. Native host-extension compilation is the
+repository's normal `python setup.py build_ext` step and is separate from this
+standalone device compile check.

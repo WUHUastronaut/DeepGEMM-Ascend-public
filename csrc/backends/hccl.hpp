@@ -57,6 +57,12 @@ public:
         DJ_HOST_ASSERT(urma->rank_hosts == rank_hosts, "Rank {} changed Combine URMA rank topology", rank_idx);
     }
 
+    std::unique_ptr<UrmaChannels> scenario_channels(const std::vector<uint32_t>& hosts,
+                                                    uint32_t six, uint32_t two) {
+        return std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks,
+                                              (six + two == 0 ? kNumAICores : six + two), memory_tag + "/scenario", hosts, six, two);
+    }
+
     static std::shared_ptr<HCCLSymmetricBuffer> acquire(
         const std::string& group_name,
         uint32_t rank_idx,

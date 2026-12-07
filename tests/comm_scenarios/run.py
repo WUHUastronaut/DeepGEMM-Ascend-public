@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import statistics
 
-from cases import COPY, Case, describe, matrix, plans
+from cases import COPY, JETTIES, Case, describe, matrix, plans
 
 
 def parser():
@@ -32,6 +32,7 @@ def parser():
     p.add_argument('--scope', choices=('peer', 'expert_peer'))
     p.add_argument('--layout', choices=('direct', 'pre_aggregated'))
     p.add_argument('--builder', choices=('single', 'simt', 'simd'))
+    p.add_argument('--probe', choices=('normal', 'wrap'))
     p.add_argument('--jetties', choices=('native', '48_16', '24_24', '16_16', '16_8', '8_8', '16_0'), default='native')
     p.add_argument('--rank', type=int, default=0, help='CPU plan rank; torchrun owns runtime ranks')
     p.add_argument('--warmup', type=int, default=10)
@@ -42,7 +43,7 @@ def parser():
 
 def selected(args):
     filters = {name: getattr(args, name) for name in (
-        'bs', 'direction', 'dtype', 'plane', 'mode', 'pack', 'batch', 'scope', 'layout', 'builder')
+        'bs', 'direction', 'dtype', 'plane', 'mode', 'pack', 'batch', 'scope', 'layout', 'builder', 'probe')
         if getattr(args, name) is not None}
     overrides = dict(hidden=args.hidden, jetties=args.jetties)
     for name in ('pause_us', 'wait_stages'):
@@ -57,6 +58,9 @@ def selected(args):
                         plane='fullmesh_only' if args.world == 8 else 'clos_fullmesh')
         if args.suite == 'paced':
             defaults.update(scope='peer', pause_us=10)
+        if args.suite == 'probe':
+            defaults.update(builder='simt', probe='normal',
+                            plane='fullmesh_only' if args.world == 8 else 'clos_only')
         if args.suite == 'controls':
             defaults.update(plane='clos_only')
         if args.direction == 'read' and args.dtype is None:
@@ -79,9 +83,14 @@ def run_case(c, args, group):
     device = torch.device('npu', torch.npu.current_device())
     name = group._get_backend(device).get_hccl_comm_name(rank)
     handle = _C.SymmBuffer(rank, world, name, plan['region_bytes'])
-    use_urma = c.plane != 'fullmesh_only'
+    force_urma = c.suite == 'probe'
+    use_urma = c.plane != 'fullmesh_only' or force_urma
+    hosts = [] if force_urma and c.plane == 'fullmesh_only' else [r // 8 for r in range(world)]
+    created_channels = None
     if use_urma:
-        handle.prepare_combine_urma([r // 8 for r in range(world)])
+        six, two = (0, 0) if c.jetties == 'native' else JETTIES[c.jetties]
+        created_channels = _C._prepare_comm_scenario(handle, hosts, six, two)
+    trace = torch.full((c.owner_count, 10), -1, dtype=torch.int64, device=device)
     ops = torch.tensor(plan['operations'], dtype=torch.int64, device=device)
     bounds = torch.tensor(plan['bounds'], dtype=torch.int64, device=device)
     align = ClockAlign(group, lead_us=1000000)
@@ -95,7 +104,8 @@ def run_case(c, args, group):
         # Encode route, word position and epoch so stale/cross-peer/partial writes fail.
         rows = torch.tensor(ids, dtype=torch.int64, device=device)[:, None]
         columns = torch.arange(words_per_row, dtype=torch.int64, device=device)[None, :]
-        return ((rows * 65537 + columns + epoch * 1000003) & 0x7fffffff).to(torch.int32).flatten()
+        value = ((rows * 65537 + columns + epoch * 1000003) & 0x7fffffff).to(torch.int32)
+        return torch.where(rows < 0, -1, value).flatten()
 
     durations = []
     for iteration in range(args.warmup + args.samples):
@@ -108,7 +118,9 @@ def run_case(c, args, group):
 
         def launch():
             _C._run_comm_scenario(handle, ops, bounds, rank, c.direction == 'read', use_urma,
-                                  c.pause_us * CYCLES_PER_US)
+                                  c.pause_us * CYCLES_PER_US, c.row_bytes,
+                                  -1 if c.jetties == 'native' else JETTIES[c.jetties][0],
+                                  ('single', 'simt', 'simd').index(c.builder), force_urma, trace)
 
         if iteration < args.warmup:
             launch()  # Also compile the JIT kernel before any timed release.
@@ -122,7 +134,16 @@ def run_case(c, args, group):
             durations.append(start.elapsed_time(stop) * 1000)
         torch.npu.synchronize()
         dist.barrier(group)  # All senders retired before any receiver validates/reuses a slot.
-        valid = torch.equal(words[recv_start:recv_start + recv_words], pattern(plan['receive_ids'], epoch))
+        valid = (torch.equal(words[recv_start:recv_start + recv_words], pattern(plan['receive_ids'], epoch))
+                 and torch.equal(words[:src_words], pattern(plan['source_ids'], epoch)))
+        if c.suite == 'probe':
+            for row in trace.cpu().tolist():
+                if row[0] < 0:
+                    continue
+                depth, cq_depth, initial, initial_cq, wrap_head, wrap_cq, final, final_cq, sq_tail, cq_tail = row
+                valid &= sq_tail == final and cq_tail == final_cq and final_cq > initial_cq
+                if c.probe == 'wrap':
+                    valid &= wrap_head % depth == depth - 1 and wrap_cq % cq_depth == cq_depth - 1
         passed = torch.tensor([int(valid)], dtype=torch.int32, device=device)
         dist.all_reduce(passed, op=dist.ReduceOp.MIN, group=group)
         if passed.item() != 1:
@@ -139,8 +160,9 @@ def run_case(c, args, group):
                 totals['fullmesh' if actor // 8 == peer // 8 else 'clos'] += count
     totals['total'] = totals['clos'] + totals['fullmesh']
     slowest = [max(values) for values in zip(*rank_us)]
-    return dict(case=asdict(c), status='passed', backend='native_urma_write+mte' if use_urma else 'native_mte',
-                channel_policy='native_combine_lane_6_2_rank_staggered' if use_urma else None,
+    return dict(case=asdict(c), status='passed', backend=f'native_urma_{c.direction}+mte' if use_urma else 'native_mte',
+                channel_policy=('native_combine_lane_6_2_rank_staggered' if c.jetties == 'native' else c.jetties) if use_urma else None,
+                created_channels=created_channels, queue_trace=trace.cpu().tolist(),
                 warmup=args.warmup, samples=args.samples, rank_us=rank_us,
                 slowest_rank_us=dict(min=min(slowest), median=statistics.median(slowest), max=max(slowest)),
                 payload_bytes=totals, bandwidth_gb_s_per_rank={

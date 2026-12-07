@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""CPU tests and standalone Ascend950 compilation. Does not initialize an NPU."""
+import argparse
+import itertools
+from pathlib import Path
+import subprocess
+import sys
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--sdk', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    repo = Path(__file__).resolve().parents[2]
+    sdk = args.sdk.resolve()
+    compiler = sdk / 'bin/bisheng'
+    if not compiler.is_file():
+        parser.error('SDK bin/bisheng unavailable')
+    args.output.mkdir(parents=True, exist_ok=True)
+    output = args.output.resolve()
+    subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests/comm_scenarios', '-p', 'test_*.py'],
+                   cwd=repo, check=True)
+    cpu_test = output / 'descriptor_cpu'
+    subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(repo / 'deep_gemm/include'),
+                    str(repo / 'tests/urma_descriptor_cpu.cpp'), '-o', str(cpu_test)], check=True)
+    subprocess.run([str(cpu_test)], check=True)
+    includes = [repo / 'deep_gemm/include', sdk / 'include']
+    for arch in ('aarch64-linux', 'x86_64-linux'):
+        for rel in ('asc/include/adv_api', 'include/ascendc/include/adv_api'):
+            path = sdk / arch / rel
+            if path.is_dir():
+                includes.append(path)
+    for world, read, builder in itertools.product((8, 64), (False, True), range(3)):
+        name = f'world{world}-read{int(read)}-builder{builder}'
+        source = output / f'{name}.asc'
+        source.write_text('#include <deep_gemm/testing/comm_scenarios.hpp>\n'
+                          'static void __instantiate() {\n'
+                          f'  auto p = reinterpret_cast<void*>(&deep_gemm::comm_scenarios::run<{world}, {str(read).lower()}, {builder}>);\n'
+                          '}\n')
+        cmd = [str(compiler), '-O2', '--npu-arch=dav-3510', '--cce-aicore-only', '-std=c++17',
+               '-mllvm', '-enable-hiipu-vf-loop-unroll', '-mllvm', '-cce-aicore-dcpreload-args=false',
+               '--cce-disable-vf-stack-reserved-ubuf']
+        for path in includes:
+            cmd += ['-I', str(path)]
+        cmd += [str(source), '-o', str(output / f'{name}.rel.o')]
+        subprocess.run(cmd, check=True, timeout=180)
+        print(f'COMPILED {name}', flush=True)
+
+
+if __name__ == '__main__':
+    main()
