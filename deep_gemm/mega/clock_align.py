@@ -1,6 +1,7 @@
 """校准 Ascend 950 设备时钟，并在当前 NPU stream 上定时放行。"""
 
 from contextlib import contextmanager
+from time import perf_counter
 
 from .timer import CYCLES_PER_US
 
@@ -72,7 +73,9 @@ class ClockAlign:
             # 取拟合结束后的设备时间，为后续 host gather 和异步提交预留时间。
             _C._clock_align_sleep_until(0, self.release)
             local_cycle = int(self.release[1].item())
+            gather_start = perf_counter()
             ranks = self._gather((int(model is not None), local_cycle))
+            gather_us = (perf_counter() - gather_start) * 1e6
             failed = [rank for rank, (ok, _) in enumerate(ranks) if not ok]
             if failed:
                 raise RuntimeError(f'{operation}: clock calibration failed on ranks {failed}')
@@ -81,7 +84,7 @@ class ClockAlign:
             tick = 1000 * CYCLES_PER_US
             reference_cycle = ((ranks[0][1] + self.lead_us * CYCLES_PER_US + tick - 1) // tick) * tick
             info.update(reference_cycle=reference_cycle, offset_cycles=offset, error_bound_cycles=error_bound,
-                        tick_cycles=tick)
+                        tick_cycles=tick, gather_us=gather_us)
             _C._clock_align_sleep_until(reference_cycle - offset, self.release)
 
         yield info, before_launch
@@ -93,6 +96,13 @@ class ClockAlign:
         observed = self._gather((entered + offset, released + offset))
         failed = [rank for rank, (start, end) in enumerate(observed) if not start < reference_cycle <= end]
         if failed:
-            raise RuntimeError(f'{operation}: missed clock-align deadline on ranks {failed}')
+            entry_delta_us = [(start - reference_cycle) / CYCLES_PER_US for start, _ in observed]
+            release_delta_us = [(end - reference_cycle) / CYCLES_PER_US for _, end in observed]
+            raise RuntimeError(
+                f'{operation}: missed clock-align deadline on {len(failed)} ranks; '
+                f'entry_delta_us=[{min(entry_delta_us):.3f},{max(entry_delta_us):.3f}], '
+                f'release_delta_us=[{min(release_delta_us):.3f},{max(release_delta_us):.3f}], '
+                f'gather_us={info["gather_us"]:.3f}, lead_us={self.lead_us}, '
+                f'offset_cycles={offset}, error_bound_cycles={info["error_bound_cycles"]}')
         info['release_cycle'] = released + offset
         info['release_skew_cycles'] = max(row[1] for row in observed) - min(row[1] for row in observed)
