@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from cases import Case
 from checkpoint import VERSION, append_result, case_key, completed_cases, source_signature
-from run import execute_cases, parser
+from run import CaseValidationError, execute_cases, parser
 
 
 def result(case, signature='source-A', status='passed', warmup=1, samples=1):
@@ -127,7 +127,7 @@ class CheckpointTest(unittest.TestCase):
 
     def test_batch_failure_then_resume_skips_success_and_finishes_remaining(self):
         cases = [self.case, replace(self.case, probe='wrap')]
-        args = SimpleNamespace(warmup=1, samples=1, output=self.output, resume=True)
+        args = SimpleNamespace(matrix=False, warmup=1, samples=1, output=self.output, resume=True)
         attempted = []
 
         def fail_second(c, args, group):
@@ -156,21 +156,42 @@ class CheckpointTest(unittest.TestCase):
     def test_different_rank_inputs_fail_before_execution(self):
         dist = RootDist()
         dist.all_gather_object = lambda out, value, group: out.__setitem__(slice(None), [value, 'different'])
-        args = SimpleNamespace(warmup=1, samples=1, output=self.output, resume=True)
+        args = SimpleNamespace(matrix=False, warmup=1, samples=1, output=self.output, resume=True)
         with patch('run.run_case') as execute:
             with self.assertRaisesRegex(ValueError, 'all ranks'):
                 execute_cases([self.case], args, dist)
             execute.assert_not_called()
 
+    def test_resume_retries_validation_failure_after_matrix_kept_running(self):
+        cases = [self.case, replace(self.case, probe='wrap'), replace(self.case, pack=3)]
+        args = SimpleNamespace(matrix=True, warmup=1, samples=1, output=self.output, resume=True)
+        attempted = []
+
+        def validate(c, args, group):
+            attempted.append(c)
+            if c == cases[1]:
+                raise CaseValidationError('synchronized validation failure')
+            return result(c)
+
+        with patch('run.source_signature', return_value='source-A'), patch('run.run_case', side_effect=validate):
+            counts = execute_cases(cases, args, RootDist())
+        self.assertEqual(counts, dict(passed=2, failed=1, unsupported=0))
+        self.assertEqual(attempted, cases)
+        with patch('run.source_signature', return_value='source-A'), patch('run.run_case', return_value=result(cases[1])) as execute:
+            counts = execute_cases(cases, args, RootDist())
+        execute.assert_called_once_with(cases[1], args, RootDist.group.WORLD)
+        self.assertEqual(counts, dict(passed=1, failed=0, unsupported=0))
+        self.assertEqual(len(completed_cases(self.output, 'source-A')), 3)
+
     def test_root_output_errors_are_broadcast_before_next_case(self):
-        args = SimpleNamespace(warmup=1, samples=1, output=self.output, resume=True)
+        args = SimpleNamespace(matrix=False, warmup=1, samples=1, output=self.output, resume=True)
         with patch('run.run_case', return_value=result(self.case)), patch('run.append_result', side_effect=OSError('disk full')):
             with self.assertRaisesRegex(RuntimeError, 'cannot write checkpoint.*disk full'):
                 execute_cases([self.case], args, RootDist())
 
     def test_worker_uses_root_plan_without_opening_its_local_output(self):
         cases = [self.case, replace(self.case, probe='wrap')]
-        args = SimpleNamespace(warmup=1, samples=1, output=self.output, resume=True)
+        args = SimpleNamespace(matrix=False, warmup=1, samples=1, output=self.output, resume=True)
         dist = RootDist()
         dist.get_rank = lambda: 1
         replies = iter([dict(pending=[1], error=None), None])
@@ -183,7 +204,7 @@ class CheckpointTest(unittest.TestCase):
 
     def test_non_resume_run_still_executes_previously_passed_case(self):
         append_result(self.output, result(self.case))
-        args = SimpleNamespace(warmup=1, samples=1, output=self.output, resume=False)
+        args = SimpleNamespace(matrix=False, warmup=1, samples=1, output=self.output, resume=False)
         with patch('run.source_signature', return_value='source-A'), patch('run.run_case', return_value=result(self.case)) as execute:
             execute_cases([self.case], args, RootDist())
             execute.assert_called_once()
@@ -191,7 +212,7 @@ class CheckpointTest(unittest.TestCase):
 
     def test_read_error_stops_before_any_case(self):
         self.output.write_text('invalid record\n', encoding='utf-8')
-        args = SimpleNamespace(warmup=1, samples=1, output=self.output, resume=True)
+        args = SimpleNamespace(matrix=False, warmup=1, samples=1, output=self.output, resume=True)
         with patch('run.run_case') as execute:
             with self.assertRaisesRegex(RuntimeError, 'cannot read checkpoint.*invalid JSONL'):
                 execute_cases([self.case], args, RootDist())

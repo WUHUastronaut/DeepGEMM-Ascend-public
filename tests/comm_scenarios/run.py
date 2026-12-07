@@ -13,6 +13,10 @@ from cases import COPY, Case, describe, jetty_counts, matrix, plans
 from checkpoint import VERSION, append_result, case_key, completed_cases, source_signature
 
 
+class CaseValidationError(RuntimeError):
+    """Every rank reached the same failed payload/queue validation boundary."""
+
+
 def jetty_arg(value):
     try:
         jetty_counts(value)
@@ -227,7 +231,7 @@ def run_case(c, args, group):
                                       expected=int(expected_cpu[word].item()), actual=int(actual_cpu[word].item()))
                     detail['regions'].append(region)
             print('COMM_MISMATCH ' + json.dumps(detail), flush=True)
-            raise RuntimeError(f'payload mismatch at epoch {epoch}; local rank {rank} valid={valid}')
+            raise CaseValidationError(f'global validation failed at epoch {epoch}; local rank {rank} valid={valid}')
 
     local = torch.tensor(durations, dtype=torch.float32, device=device)
     gathered = torch.empty(world * args.samples, dtype=local.dtype, device=device)
@@ -258,7 +262,7 @@ def execute_cases(chosen, args, dist):
     rank = dist.get_rank()
     signature = source_signature()
     keys = [case_key(c, args.warmup, args.samples, signature) for c in chosen]
-    selection = hashlib.sha256(json.dumps(keys).encode()).hexdigest()
+    selection = hashlib.sha256(json.dumps(dict(keys=keys, matrix=args.matrix)).encode()).hexdigest()
     peers = [None] * dist.get_world_size()
     dist.all_gather_object(peers, selection, group=group)
     if len(set(peers)) != 1:
@@ -278,6 +282,7 @@ def execute_cases(chosen, args, dist):
     if args.resume and rank == 0:
         print(json.dumps(dict(event='resume', selected=len(chosen), skipped=len(chosen) - len(pending),
                               pending=len(pending))), flush=True)
+    counts = dict(passed=0, failed=0, unsupported=0)
     for index in pending:
         c = chosen[index]
         checkpoint = dict(version=VERSION, key=keys[index], code=signature)
@@ -287,13 +292,17 @@ def execute_cases(chosen, args, dist):
             else:
                 receipt = run_case(c, args, group)
         except Exception as error:
-            if rank == 0:
-                try:
-                    append_result(args.output, dict(case=asdict(c), status='failed', warmup=args.warmup,
-                                  samples=args.samples, error=f'{type(error).__name__}: {error}', checkpoint=checkpoint))
-                except (OSError, ValueError) as write_error:
-                    print(f'Could not record failed case: {write_error}', file=sys.stderr, flush=True)
-            raise
+            receipt = dict(case=asdict(c), status='failed', warmup=args.warmup,
+                           samples=args.samples, error=f'{type(error).__name__}: {error}', checkpoint=checkpoint)
+            # Only this error follows a successful all-rank validation reduction.
+            if not (args.matrix and isinstance(error, CaseValidationError)):
+                if args.resume and rank == 0:
+                    try:
+                        append_result(args.output, receipt)
+                    except (OSError, ValueError) as write_error:
+                        print(f'Could not record failed case: {write_error}', file=sys.stderr, flush=True)
+                raise
+        counts[receipt['status']] += 1
         receipt['checkpoint'] = checkpoint
         write_error = [None]
         if rank == 0:
@@ -306,6 +315,7 @@ def execute_cases(chosen, args, dist):
         dist.broadcast_object_list(write_error, src=0, group=group)
         if write_error[0]:
             raise RuntimeError('cannot write checkpoint: ' + write_error[0])
+    return counts
 
 
 def main():
@@ -347,9 +357,14 @@ def main():
     try:
         if dist.get_world_size() != args.world or int(os.environ['LOCAL_WORLD_SIZE']) != args.local_world:
             raise ValueError('torchrun world/local world must match the selected topology')
-        execute_cases(chosen, args, dist)
+        counts = execute_cases(chosen, args, dist)
     finally:
         dist.destroy_process_group()
+    if args.matrix:
+        if int(os.environ['RANK']) == 0:
+            print('COMM_MATRIX_SUMMARY ' + json.dumps(counts), flush=True)
+        if counts['failed']:
+            raise SystemExit(1)
 
 
 if __name__ == '__main__':

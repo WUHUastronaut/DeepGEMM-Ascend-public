@@ -44,6 +44,11 @@ python3 -m unittest discover -s tests/comm_scenarios -p 'test_*.py' -v
 
 `--list` 输出 JSONL 配置，`--plan` 输出一个 rank 的 JSON 计划，`--run` 执行一个设备用例，
 `--run --matrix` 执行选中的矩阵。列举和计划输出标记 `construction_only: true`，设备结果另行记录。
+矩阵中某例的数据或队列校验失败时，所有 rank 在已有的全局校验后结束该例，写出
+`status: failed` 和错误信息，然后继续下一例。最后打印 `COMM_MATRIX_SUMMARY`，统计
+passed/failed/unsupported；有失败时，在整个矩阵跑完后返回退出码 1。
+单例 `--run` 保持失败即报错。设备崩溃、通信超时、编译或初始化异常仍终止运行，
+以免在已损坏或 rank 不同步的状态中继续；这里没有增加进程重启或额外协调服务。
 `--bs`、`--direction`、`--pack` 等选项过滤矩阵；jetty、SGE 布局、pause、wait 和 READ 工作集选项接受多个值，展开配置组合。
 paced 默认矩阵使用 single builder，显式选择 SIMT/SIMD 也可构造。`--plan` 每个选项只能选择一个值。
 
@@ -82,7 +87,8 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
 其它 rank 不读取各自本地的结果文件；每例结果完成写入并同步落盘后才开始下一例。
 `event=resume` 的启动日志报告 selected、skipped 和 pending 数量，不写入结果 JSONL。
 
-实际失败仍会终止本次任务。能捕获到的失败记录为 `status=failed`，重跑成功后追加新的 passed，
+矩阵中的全局数据/队列校验失败会记录为 `status=failed` 并继续后续用例，最后以退出码 1 报告失败；
+其它设备、通信或初始化异常仍终止。启用续跑时会尽可能记录这些异常，重跑成功后追加新的 passed，
 历史记录保留；同一配置以最后一个匹配指纹的记录为准。未完成、unsupported、测量值不完整
 或旧版本缺少 checkpoint 指纹的记录均不会被视为已通过。不带 `--resume` 时照常重新执行。
 末尾被写断的半条 JSON 会先备份为结果文件旁的 `.partial-*` 文件，再恢复到完整记录边界；
@@ -90,6 +96,8 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
 
 每个独立任务使用不同的结果文件，不支持多个作业同时写同一个 `--output`。
 更换主机、NPU、驱动或运行环境时应使用新的结果路径；源码指纹不代替硬件和环境身份。
+`COMM_MATRIX_SUMMARY` 统计本次实际执行的 passed/failed/unsupported，已复用的记录计入
+`event=resume` 的 skipped，不重复计入执行统计。
 
 ## 七个基础功能配方
 
