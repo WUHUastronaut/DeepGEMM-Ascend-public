@@ -134,8 +134,11 @@ def run_case(c, args, group):
             durations.append(start.elapsed_time(stop) * 1000)
         torch.npu.synchronize()
         dist.barrier(group)  # All senders retired before any receiver validates/reuses a slot.
-        valid = (torch.equal(words[recv_start:recv_start + recv_words], pattern(plan['receive_ids'], epoch))
-                 and torch.equal(words[:src_words], pattern(plan['source_ids'], epoch)))
+        expected_receive = pattern(plan['receive_ids'], epoch)
+        expected_source = pattern(plan['source_ids'], epoch)
+        receive_valid = torch.equal(words[recv_start:recv_start + recv_words], expected_receive)
+        source_valid = torch.equal(words[:src_words], expected_source)
+        valid = receive_valid and source_valid
         if c.suite == 'probe':
             for row in trace.cpu().tolist():
                 if row[0] < 0:
@@ -147,6 +150,29 @@ def run_case(c, args, group):
         passed = torch.tensor([int(valid)], dtype=torch.int32, device=device)
         dist.all_reduce(passed, op=dist.ReduceOp.MIN, group=group)
         if passed.item() != 1:
+            detail = dict(rank=rank, epoch=epoch, local_valid=valid,
+                          receive_equal=receive_valid, source_equal=source_valid, regions=[])
+            if not receive_valid or not source_valid:
+                for name, actual, expected, ids, gpu_equal in (
+                    ('receive', words[recv_start:recv_start + recv_words], expected_receive, plan['receive_ids'], receive_valid),
+                    ('source', words[:src_words], expected_source, plan['source_ids'], source_valid),
+                ):
+                    if gpu_equal:
+                        continue
+                    actual_cpu, expected_cpu = actual.cpu(), expected.cpu()
+                    bad = (actual_cpu != expected_cpu).nonzero().flatten()
+                    region = dict(name=name, gpu_equal=gpu_equal, d2h_bad_words=bad.numel())
+                    if bad.numel():
+                        word = int(bad[0].item())
+                        row = word // words_per_row
+                        route = ids[row]
+                        sender = route % 64 if route >= 0 else None
+                        region.update(first_word=word, row=row, route=route, sender_rank=sender,
+                                      plane=('guard' if route < 0 else
+                                             'fullmesh' if sender // 8 == rank // 8 else 'clos'),
+                                      expected=int(expected_cpu[word].item()), actual=int(actual_cpu[word].item()))
+                    detail['regions'].append(region)
+            print('COMM_MISMATCH ' + json.dumps(detail), flush=True)
             raise RuntimeError(f'payload mismatch at epoch {epoch}; local rank {rank} valid={valid}')
 
     local = torch.tensor(durations, dtype=torch.float32, device=device)
