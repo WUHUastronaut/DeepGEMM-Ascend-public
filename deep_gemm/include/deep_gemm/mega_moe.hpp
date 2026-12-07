@@ -2148,9 +2148,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         notify_intra_block<PIPE_S, 0>(kMetadataFull);
 
         // With shared experts, all 36 AIV0 cores are idle waiting for AIC to finish Shared GMM1 and release kL1BEmpty.
-        // Queue inactive-bank 0xFF resets on AIV0's independent PIPE_MTE3 (zero AIV1 Shared SwiGLU blocking, zero tail flush).
+        // Complete inactive-bank 0xFF resets on AIV0's independent PIPE_MTE3 before entering aiv0_weight_pipeline
+        // (zero AIV1 Shared SwiGLU blocking, zero UB overlap with full-UB weight staging, zero tail drain).
         constexpr bool kAiv0ShadowReset = kSentinel and kConfig.num_shared_experts > 0;
-        bool aiv0_did_shadow_reset = false;
         if constexpr (kAiv0ShadowReset) {
             const uint32_t reset_tokens = min(prev_tokens, kConfig.num_max_tokens_per_rank);
             const uint32_t reset_chunk = ceil_div(reset_tokens, kNumAICores);
@@ -2158,10 +2158,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, reset_tokens);
             if (reset_tok_begin < reset_tok_end) {
                 constexpr uint32_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
-                constexpr ub_ptr<bfloat16_t> ub_sentinel_reset(1, kConfig.hidden, UBSizeBytes - kRowBytes);
+                constexpr ub_ptr<bfloat16_t> ub_sentinel_reset(1, kConfig.hidden, 0);
                 static_assert(kRowBytes <= UBSizeBytes and kRowBytes % sizeof(vector_uint32_t) == 0);
-                static_assert(kNumFP4Stages * (L0BSizeBytes / 2) + 2 * L0BSizeBytes <= ub_sentinel_reset.addr,
-                              "AIV0 shadow reset overlaps weight pipeline UB");
                 const auto inactive_combine_input = kWorkspace.combine_input.get_ptr(buffer, (active_bank ^ 1ull) * kWorkspace.combine_bank_elems);
                 vf_fill_sentinel<kRowBytes>(ub_sentinel_reset.template ptr<uint32_t>());
                 notify<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
@@ -2175,7 +2173,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                                              asc_store_l2_cache_mode::NOTALLOC_CLEAN, kRowBytes, 0);
                     }
                 }
-                aiv0_did_shadow_reset = true;
+                notify<PIPE_MTE3, PIPE_S>(kCommDone);
+                wait<PIPE_MTE3, PIPE_S>(kCommDone);
+                asc_sync_data_barrier(DSB_DDR);
             }
         }
 
@@ -2190,14 +2190,6 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
         combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer);
-        if constexpr (kAiv0ShadowReset) {
-            if (aiv0_did_shadow_reset) {
-                // Ensure AIV0's shadow inactive-bank resets have retired to DDR before kCleanupReadyID publishes retired->epoch.
-                notify<PIPE_MTE3, PIPE_S>(kCommDone);
-                wait<PIPE_MTE3, PIPE_S>(kCommDone);
-                asc_sync_data_barrier(DSB_DDR);
-            }
-        }
         if constexpr (kLowLatency and not kSentinel)
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
