@@ -428,11 +428,13 @@ def test(local_rank, args):
             case.create_inputs(num_tokens)
 
         try:
-            # Distribute cold compilation across local workers
+            # 视图初始化包含 collective；所有 rank 先按相同顺序 prepare，再分配 JIT。
             deep_gemm._C.set_dry_run(True)
             try:
-                for config in configs[local_rank::args.num_processes]:
+                for config_idx, config in enumerate(configs):
                     prepare(config)
+                    if config_idx % args.num_processes != local_rank:
+                        continue
                     case.run_fused(low_latency=args.low_latency)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
