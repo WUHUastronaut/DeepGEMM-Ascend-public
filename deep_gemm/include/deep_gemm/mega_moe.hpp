@@ -239,21 +239,27 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumAICores));
 
     if constexpr (kPreloadStages > 0) {
-        static_assert(kLowLatency, "Preload stages are only used in low-latency sentinel polling");
+        static_assert(kLowLatency and not kRMSNorm, "Preload stages are only used in low-latency non-RMSNorm sentinel polling");
         static_assert(kNumInputs < 32, "Preload bitmask requires fewer than 32 inputs");
-        static_assert(kPreloadStages * kConfig.num_topk <= kSentinelStatusBytes / sizeof(uint16_t));
+        static_assert(kPreloadStages <= kSentinelStatusBytes / sizeof(uint16_t));
         constexpr uint32_t kRoutedMask = (1u << kConfig.num_topk) - 1u;
+        constexpr uint64_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
+        constexpr uint64_t kRouteStrideBytes = static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes;
+
+        if constexpr (kHasSharedExperts) {
+            if (state.num_remaining_tokens > 0 and not state.shared_output_ready)
+                return false;
+        }
+
         for (bool emitted = true; emitted and state.num_remaining_tokens > 0;) {
             emitted = false;
-            struct CheckItem { uint8_t stage, route, dst_row; };
-            CheckItem checks[kPreloadStages * kConfig.num_topk];
-            uint32_t num_checks = 0;
+            uint32_t checked_mask = 0;
 
+            // Stage 1: claim free slots, fast-filter routed tails, 1-DMA load ready tokens, and launch fused reduce+sentinel VF.
             #pragma unroll
             for (uint32_t s = 0; s < kPreloadStages; ++ s) {
                 auto& slot = slots[s];
                 if (slot.tok == ~0u and state.token_idx < num_tokens) {
-                    wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
                     uint32_t valid = uint32_t{kHasSharedExperts} << kConfig.num_topk;
                     uint64_t packed = 0;
                     for (uint32_t i = 0; i < kConfig.num_topk; ++ i) {
@@ -263,54 +269,90 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         if (static_cast<uint32_t>(packed >> (32 * (token_topk_idx % 2))) != ~uint32_t{0})
                             valid |= 1u << i;
                     }
-                    slot.tok = state.token_idx, slot.valid = valid, slot.pending = valid;
+                    slot.tok = state.token_idx, slot.valid = valid;
                     state.token_idx += kNumAIVs;
                 }
                 if (slot.tok == ~0u)
                     continue;
-                if constexpr (kHasSharedExperts) {
-                    constexpr uint32_t kSharedBit = 1u << kConfig.num_topk;
-                    if ((slot.pending & kSharedBit) and state.shared_output_ready) {
-                        const uint32_t dst_row = static_cast<uint32_t>(asc_popc(slot.valid & kRoutedMask));
-                        copy_gm_to_ub(ub_reduce_inputs[s].ptr() + dst_row * kConfig.hidden,
-                                      shared_output + static_cast<uint64_t>(slot.tok) * kConfig.hidden,
-                                      1, kConfig.hidden, kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-                        slot.pending &= ~kSharedBit;
-                    }
-                }
-                for (uint32_t routed = slot.pending & kRoutedMask; routed != 0; routed &= routed - 1u) {
-                    const uint32_t i = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(routed)));
+
+                const uint32_t routed_valid = slot.valid & kRoutedMask;
+                bool tails_ready = true;
+                for (uint32_t m = routed_valid; m != 0; m &= m - 1u) {
+                    const uint32_t i = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(m)));
                     const auto row_ptr = combine_input + kConfig.get_combine_m_idx(i, slot.tok) * kConfig.hidden;
                     const auto tail_ptr = reinterpret_cast<__gm__ uint64_t*>(row_ptr + kConfig.hidden) - 1;
-                    if (asc_load_dev(tail_ptr) != layout::kCombineSentinelU64) {
-                        const uint32_t dst_row = static_cast<uint32_t>(asc_popc(slot.valid & ((1u << i) - 1u)));
-                        copy_gm_to_ub(ub_reduce_inputs[s].ptr() + dst_row * kConfig.hidden, row_ptr,
-                                      1, kConfig.hidden, kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-                        checks[num_checks ++] = {static_cast<uint8_t>(s), static_cast<uint8_t>(i), static_cast<uint8_t>(dst_row)};
+                    if (asc_load_dev(tail_ptr) == layout::kCombineSentinelU64) {
+                        tails_ready = false;
+                        break;
                     }
                 }
+                if (not tails_ready)
+                    continue;
+
+                wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
+                const auto ub_inputs = ub_reduce_inputs[s].ptr();
+                const uint32_t num_routed = static_cast<uint32_t>(asc_popc(routed_valid));
+                if (routed_valid == kRoutedMask) {
+                    copy_gm_to_ub(ub_inputs, combine_input + kConfig.get_combine_m_idx(0, slot.tok) * kConfig.hidden,
+                                  kConfig.num_topk, kConfig.hidden, kRouteStrideBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                } else {
+                    uint32_t dst_row = 0;
+                    for (uint32_t m = routed_valid; m != 0; m &= m - 1u) {
+                        const uint32_t i = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(m)));
+                        copy_gm_to_ub(ub_inputs + dst_row * kConfig.hidden,
+                                      combine_input + kConfig.get_combine_m_idx(i, slot.tok) * kConfig.hidden,
+                                      1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                        ++ dst_row;
+                    }
+                }
+                if constexpr (kHasSharedExperts) {
+                    copy_gm_to_ub(ub_inputs + num_routed * kConfig.hidden,
+                                  shared_output + static_cast<uint64_t>(slot.tok) * kConfig.hidden,
+                                  1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                }
+                __ubuf__ rmsnorm_type* ub_output;
+                if constexpr (std::is_same_v<rmsnorm_type, float>)
+                    ub_output = reinterpret_cast<__ubuf__ rmsnorm_type*>(ub_inputs + kNumInputs * num_chunk_channels);
+                else
+                    ub_output = reinterpret_cast<__ubuf__ rmsnorm_type*>(ub_inputs);
+                {
+                    TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
+                    notify<PIPE_MTE2, PIPE_V>(kReduceFull, s);
+                    wait<PIPE_MTE2, PIPE_V>(kReduceFull, s);
+                    vf_combine_reduce_sentinel<kHasSharedExperts>(ub_inputs, ub_output, num_routed, kConfig.hidden,
+                                                                  ub_sentinel_status, s);
+                }
+                checked_mask |= 1u << s;
             }
 
-            if (num_checks > 0) {
-                notify<PIPE_MTE2, PIPE_V>(kSentinelLoaded);
-                wait<PIPE_MTE2, PIPE_V>(kSentinelLoaded);
-                for (uint32_t c = 0; c < num_checks; ++ c)
-                    vf_check_sentinel(ub_reduce_inputs[checks[c].stage].ptr() + static_cast<uint32_t>(checks[c].dst_row) * kConfig.hidden,
-                                      kConfig.hidden, ub_sentinel_status, c);
+            // Stage 2: one V->S check for the batch; store verified outputs on MTE3 and recycle stages.
+            if (checked_mask != 0) {
                 notify<PIPE_V, PIPE_S>(kSentinelChecked);
                 wait<PIPE_V, PIPE_S>(kSentinelChecked);
-                for (uint32_t c = 0; c < num_checks; ++ c) {
-                    if (ub_sentinel_status[c] != layout::kCombineSentinelBF16)
-                        slots[checks[c].stage].pending &= ~(1u << checks[c].route);
-                }
-            }
-
-            #pragma unroll
-            for (uint32_t s = 0; s < kPreloadStages; ++ s) {
-                auto& slot = slots[s];
-                if (slot.tok != ~0u and slot.pending == 0) {
-                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden);
-                    slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
+                const auto sentinel_status = reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status);
+                #pragma unroll
+                for (uint32_t s = 0; s < kPreloadStages; ++ s) {
+                    if ((checked_mask & (1u << s)) == 0)
+                        continue;
+                    auto& slot = slots[s];
+                    if (sentinel_status[s] != layout::kCombineSentinelBF16) {
+                        const auto ub_inputs = ub_reduce_inputs[s].ptr();
+                        __ubuf__ rmsnorm_type* ub_output;
+                        if constexpr (std::is_same_v<rmsnorm_type, float>)
+                            ub_output = reinterpret_cast<__ubuf__ rmsnorm_type*>(ub_inputs + kNumInputs * num_chunk_channels);
+                        else
+                            ub_output = reinterpret_cast<__ubuf__ rmsnorm_type*>(ub_inputs);
+                        notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
+                        wait<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
+                        copy_ub_to_gm(output + static_cast<uint64_t>(slot.tok) * kConfig.hidden,
+                                      ub_output, 1, kConfig.hidden, kConfig.hidden * sizeof(rmsnorm_type),
+                                      asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                        notify<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
+                        slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
+                    } else {
+                        // Tearing retry: return stage credit cleanly without writing output.
+                        notify<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
+                    }
                 }
             }
         }
@@ -389,9 +431,10 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         vf_check_sentinel(ub_reduce_inputs[stage_idx].ptr() + r * num_channels, num_channels, ub_sentinel_status, r);
                     notify<PIPE_V, PIPE_S>(kSentinelChecked);
                     wait<PIPE_V, PIPE_S>(kSentinelChecked);
+                    const auto sentinel_status = reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status);
                     bool ready = true;
                     for (uint32_t r = 0; r < num_inputs; ++ r)
-                        ready &= ub_sentinel_status[r] != layout::kCombineSentinelBF16;
+                        ready &= sentinel_status[r] != layout::kCombineSentinelBF16;
                     if (not ready) {
                         if constexpr (kRMSNorm)
                             notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, stage_idx);
@@ -476,15 +519,34 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         notify<PIPE_MTE2, PIPE_V>(kReduceFull);
         wait<PIPE_MTE2, PIPE_V>(kReduceFull);
     }
-    struct { uint32_t tok = ~0u, valid = 0, pending = 0; } slots[kPreloadStages ? kPreloadStages : 1]{};
+    struct { uint32_t tok = ~0u, valid = 0; } slots[kPreloadStages ? kPreloadStages : 1]{};
     // 这段包含轮询、预取和归约发射，不是纯等待。
     timer.start(AIV_FINAL_REDUCE_POLL);
     comm::wait_until([&]() __aicore__ {
+        const bool epilogue_done = poll_epilogue();
+        if (reduce.num_remaining_tokens == 0) {
+            if (epilogue_done)
+                return true;
+            if constexpr (kLowLatency)
+                comm::backoff();
+            return false;
+        }
+        // Quiet-phase gate: do not hammer combine_input GM while shared Linear2 is still running.
+        if constexpr (kLowLatency and kConfig.num_shared_experts > 0) {
+            if (not reduce.shared_output_ready) {
+                reduce.shared_output_ready = comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, 0,
+                    min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumAICores));
+                if (not reduce.shared_output_ready) {
+                    comm::backoff(256u);
+                    return false;
+                }
+            }
+        }
         const uint32_t prev_rem = reduce.num_remaining_tokens;
         const bool reduce_done = advance_combine_reduce<kWorkspace, kLowLatency, kRMSNorm, true, kPreloadStages>(
             buffer, output, num_tokens, active_bank, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, ~0u, slots,
             ub_sentinel_status.ptr());
-        if (poll_epilogue() and reduce_done)
+        if (epilogue_done and reduce_done)
             return true;
         if constexpr (kLowLatency) {
             if (reduce.num_remaining_tokens == prev_rem) {
@@ -501,8 +563,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         if constexpr (kPreloadStages > 0) {
             constexpr uint32_t kRoutedMask = (1u << kConfig.num_topk) - 1u;
             for (uint32_t s = 0; s < kPreloadStages; ++ s) {
-                if (slots[s].tok != ~0u and (slots[s].pending & kRoutedMask) != 0) {
-                    const uint32_t route = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(slots[s].pending & kRoutedMask)));
+                if (slots[s].tok != ~0u and (slots[s].valid & kRoutedMask) != 0) {
+                    const uint32_t route = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(slots[s].valid & kRoutedMask)));
                     peer_idx = asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(buffer, slots[s].tok * kConfig.num_topk + route)) >> 24;
                     break;
                 }
