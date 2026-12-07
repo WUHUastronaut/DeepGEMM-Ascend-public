@@ -5,6 +5,9 @@ arrivals independently of the transport. Execute supported workloads through
 DeepGEMM's `SymmBuffer`, `urma::Jetty` and MTE primitives. No TileXR library,
 headers, bootstrap, memory registration or queue implementation is needed.
 
+For seven fixed functional checks on hardware, see
+[最小功能测试说明](MINIMAL_FUNCTIONAL_TEST_CN.md).
+
 ## Inspect without hardware
 
 From the repository root:
