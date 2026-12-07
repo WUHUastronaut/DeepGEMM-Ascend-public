@@ -1218,6 +1218,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         asc_store_dev(&retired->num_experts, uint64_t{kConfig.num_experts});
         asc_store_dev(&retired->metadata_end, kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t));
         asc_store_dev(&retired->prev_tokens, uint64_t{kSentinel ? num_tokens : 0u});
+        asc_store_dev(kWorkspace.sentinel_ready_epoch.get_ptr(buffer), epoch);
         asc_store_dev(&retired->epoch, epoch);
     }
     asc_sync_data_barrier(DSB_DDR);
@@ -1232,7 +1233,7 @@ constexpr uint32_t kCombineWqeRows = 64;
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type, bool kTimer>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
-                                          uint64_t active_bank, uint32_t prev_tokens,
+                                          uint64_t current_epoch, uint32_t prev_tokens,
                                           CombineReduceState<kWorkspace>& reduce,
                                           float activation_clamp, uint32_t core_idx, const layout::SymBuffer& sym_buffer,
                                           __gm__ rmsnorm_type* rms_weight, float rms_eps, PipelineTimer<kTimer>& timer
@@ -1242,6 +1243,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                           ) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
+    const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
 
@@ -1318,6 +1320,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
                          [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
         jetty_state->start_head = jetty_state->head;
+    };
+    // Drain any CQEs deferred from the previous invocation non-blockingly now; finish before routed Linear1/push.
+    bool prev_urma_retired = (jetty_state->completed == jetty_state->completions);
+    while (not prev_urma_retired) {
+        const uint32_t before = jetty_state->completed;
+        if (jetty.poll() == before)
+            break;
+        prev_urma_retired = (jetty_state->completed == jetty_state->completions);
+    }
+    if (prev_urma_retired)
+        jetty_state->start_head = jetty_state->head;
+    const auto ensure_prev_urma_retired = [&]() __aicore__ {
+        if (not prev_urma_retired) {
+            retire_urma();
+            prev_urma_retired = true;
+        }
     };
     const auto submit_urma = [&]() __aicore__ {
         if (jetty.num_written_wqes == 0)
@@ -1564,6 +1582,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         if (pull.m_idx_in_block >= pull.valid_m) {
             if (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 1) {
+#if DEEP_GEMM_COMBINE_URMA
+                // Ensure all 36 AIV1s retire prior-epoch URMA reads from routed.output before AIC can start routed Linear1/Linear2.
+                ensure_prev_urma_retired();
+#endif
                 const auto trace = timer.begin(AIV_DISPATCH_SYNC);
                 publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
                 timer.finish(AIV_DISPATCH_SYNC, trace);
@@ -1763,6 +1785,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_URMA
             if (jetty.has_peer(dst_rank_idx)) {
+                ensure_prev_urma_retired();
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth)
@@ -1991,13 +2014,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
 #if DEEP_GEMM_COMBINE_URMA
+    ensure_prev_urma_retired();
     submit_urma();
     wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
     uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head;
     if (lag_enabled)
         num_urma_rows -= jetty_state->completions - initial_urma_completions;
     asc_store_dev(urma_rows + core_idx, num_urma_rows);
-    auto urma_drain = urma::DrainState::capture(jetty_state);
     // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
     while (epi.phase != sched::BlockPhase::kDone and
            asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms)
@@ -2005,15 +2028,24 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     if (epi.phase == sched::BlockPhase::kNone)
         advance_epilogue(true);
     // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, local pushes, WQEs) before combine_reduce reuses UB.
+    // Final URMA CQE retirement is deferred to the next invocation's jetty init / pre-kDispatched barrier.
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
-    urma_drain.poll_ready();
+    if constexpr (kConfig.num_shared_experts > 0) {
+        // Publish sentinel_ready_epoch once all 72 AIVs finish inactive-bank reset + dispatch pull + URMA submit,
+        // BEFORE combine_reduce and AIC cleanup (~25 us earlier than retired->epoch on BS=1024).
+        asc_sync_data_barrier(DSB_DDR);
+        const auto push_done_ptr = kWorkspace.combine_push_done.get_ptr(buffer);
+        asc_atomic_add(push_done_ptr, uint32_t{1});
+        asc_sync_data_barrier(DSB_DDR);
+        if (asc_load_dev(push_done_ptr) == kNumAIVs)
+            asc_store_dev(kWorkspace.sentinel_ready_epoch.get_ptr(buffer), current_epoch);
+    }
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         while (epi.phase != sched::BlockPhase::kDone and
                (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
             advance_epilogue(true);
-        const bool urma_done = urma_drain.poll_ready();
-        return epi.phase == sched::BlockPhase::kDone and urma_done;
+        return epi.phase == sched::BlockPhase::kDone;
     });
 #else
     if constexpr (kLowLatency) {
@@ -2106,7 +2138,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // Both AIVs own round-robin tokens and reduce as their producers finish
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
-    const uint64_t active_bank = kSentinel ? ((asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull) : 0ull;
+    const uint64_t current_epoch = kSentinel ? (asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) : 0ull;
+    const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
     const uint32_t prev_tokens = kSentinel ? static_cast<uint32_t>(asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->prev_tokens)) : 0u;
     const uint32_t num_reduce_tokens = num_tokens > aiv_idx ? ceil_div(num_tokens - aiv_idx, kNumAIVs) : 0;
     CombineReduceState<kWorkspace> reduce{.token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens};
@@ -2148,8 +2181,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         notify_intra_block<PIPE_S, 0>(kMetadataFull);
 
         // With shared experts, all 36 AIV0 cores are idle waiting for AIC to finish Shared GMM1 and release kL1BEmpty.
-        // Complete inactive-bank 0xFF resets on AIV0's independent PIPE_MTE3 before entering aiv0_weight_pipeline
-        // (zero AIV1 Shared SwiGLU blocking, zero UB overlap with full-UB weight staging, zero tail drain).
+        // Reset only the tail 32B of each 512B chunk on AIV0's independent PIPE_MTE3 (16x less DDR write volume:
+        // 61.44 MB -> 3.84 MB at BS=1024), preserving full 512B out-of-order tearing detection in vf_combine_reduce_sentinel.
         constexpr bool kAiv0ShadowReset = kSentinel and kConfig.num_shared_experts > 0;
         if constexpr (kAiv0ShadowReset) {
             const uint32_t reset_tokens = min(prev_tokens, kConfig.num_max_tokens_per_rank);
@@ -2158,25 +2191,51 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, reset_tokens);
             if (reset_tok_begin < reset_tok_end) {
                 constexpr uint32_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
-                constexpr ub_ptr<bfloat16_t> ub_sentinel_reset(1, kConfig.hidden, 0);
+                constexpr uint32_t kSentinelChunkBytes = 512;
                 static_assert(kRowBytes <= UBSizeBytes and kRowBytes % sizeof(vector_uint32_t) == 0);
                 const auto inactive_combine_input = kWorkspace.combine_input.get_ptr(buffer, (active_bank ^ 1ull) * kWorkspace.combine_bank_elems);
-                vf_fill_sentinel<kRowBytes>(ub_sentinel_reset.template ptr<uint32_t>());
-                notify<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
-                wait<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
-                for (uint32_t reset_slot = 0; reset_slot < kConfig.num_topk; ++ reset_slot) {
-                    for (uint32_t tok = reset_tok_begin; tok < reset_tok_end; tok += kMaxInactiveResetSlabRows) {
-                        const uint32_t rows = min(reset_tok_end - tok, kMaxInactiveResetSlabRows);
-                        const uint64_t m_idx = kConfig.get_combine_m_idx(reset_slot, tok);
-                        asc_copy_ub2gm_align(inactive_combine_input + m_idx * kConfig.hidden,
-                                             ub_sentinel_reset.ptr(), rows, kRowBytes,
-                                             asc_store_l2_cache_mode::NOTALLOC_CLEAN, kRowBytes, 0);
+                if constexpr (kRowBytes % kSentinelChunkBytes == 0 and kSentinelChunkBytes >= kDataBlockBytes) {
+                    constexpr uint32_t kChunksPerRow = kRowBytes / kSentinelChunkBytes;
+                    constexpr uint32_t kMaxBurstRows = 65535u / kChunksPerRow;
+                    constexpr ub_ptr<uint8_t> ub_sentinel_block(1, sizeof(vector_uint32_t), 0);
+                    vf_fill_sentinel<sizeof(vector_uint32_t)>(ub_sentinel_block.template ptr<uint32_t>());
+                    notify<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
+                    wait<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
+                    for (uint32_t reset_slot = 0; reset_slot < kConfig.num_topk; ++ reset_slot) {
+                        for (uint32_t tok = reset_tok_begin; tok < reset_tok_end; tok += kMaxBurstRows) {
+                            const uint32_t rows = min(reset_tok_end - tok, kMaxBurstRows);
+                            const uint64_t m_idx = kConfig.get_combine_m_idx(reset_slot, tok);
+                            const auto dst = reinterpret_cast<__gm__ uint8_t*>(inactive_combine_input + m_idx * kConfig.hidden) +
+                                             (kSentinelChunkBytes - kDataBlockBytes);
+                            asc_copy_ub2gm_align(dst, ub_sentinel_block.ptr(),
+                                                 static_cast<uint16_t>(rows * kChunksPerRow), kDataBlockBytes,
+                                                 asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelChunkBytes, 0);
+                        }
+                    }
+                } else {
+                    constexpr ub_ptr<bfloat16_t> ub_sentinel_reset(1, kConfig.hidden, 0);
+                    vf_fill_sentinel<kRowBytes>(ub_sentinel_reset.template ptr<uint32_t>());
+                    notify<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
+                    wait<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
+                    for (uint32_t reset_slot = 0; reset_slot < kConfig.num_topk; ++ reset_slot) {
+                        for (uint32_t tok = reset_tok_begin; tok < reset_tok_end; tok += kMaxInactiveResetSlabRows) {
+                            const uint32_t rows = min(reset_tok_end - tok, kMaxInactiveResetSlabRows);
+                            const uint64_t m_idx = kConfig.get_combine_m_idx(reset_slot, tok);
+                            asc_copy_ub2gm_align(inactive_combine_input + m_idx * kConfig.hidden,
+                                                 ub_sentinel_reset.ptr(), rows, kRowBytes,
+                                                 asc_store_l2_cache_mode::NOTALLOC_CLEAN, kRowBytes, 0);
+                        }
                     }
                 }
                 notify<PIPE_MTE3, PIPE_S>(kCommDone);
                 wait<PIPE_MTE3, PIPE_S>(kCommDone);
                 asc_sync_data_barrier(DSB_DDR);
             }
+            const auto push_done_ptr = kWorkspace.combine_push_done.get_ptr(buffer);
+            asc_atomic_add(push_done_ptr, uint32_t{1});
+            asc_sync_data_barrier(DSB_DDR);
+            if (asc_load_dev(push_done_ptr) == kNumAIVs)
+                asc_store_dev(kWorkspace.sentinel_ready_epoch.get_ptr(buffer), current_epoch);
         }
 
         uint32_t phase0_blocks = 0;
@@ -2194,7 +2253,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, active_bank, prev_tokens, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer
+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, current_epoch, prev_tokens, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer
 #if DEEP_GEMM_COMBINE_URMA
                                                            , urma_channels, urma_rows
 #endif
