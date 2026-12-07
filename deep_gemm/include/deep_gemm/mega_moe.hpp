@@ -105,7 +105,7 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
 constexpr uint32_t kSentinelStatusBytes = 256;
 constexpr uint32_t kCombinePendingWindow = 16;
 constexpr uint32_t kCombineStreamingMinTokens = 128;
-constexpr uint32_t kMaxInactiveResetSlabRows = 8;
+constexpr uint32_t kMaxInactiveResetSlabRows = 32;
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kReduceFull{5};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kReduceOutputFull{5};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kReduceEmpty{5};
@@ -1185,8 +1185,35 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
     static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= kAiv1UBEnd);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
+    // Prime kCombineWqeDone before launching async inactive-bank MTE3 resets, then overlap resets with jetty.init().
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
-        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx);
+        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), rank_idx);
+#endif
+    const uint64_t active_bank_elems = active_bank * kWorkspace.combine_bank_elems;
+    if constexpr (kLowLatency) {
+        const uint32_t reset_tokens = min(prev_tokens, kConfig.num_max_tokens_per_rank);
+        const uint32_t reset_chunk = ceil_div(reset_tokens, kNumAICores);
+        const uint32_t reset_tok_begin = min(core_idx * reset_chunk, reset_tokens);
+        const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, reset_tokens);
+        if (reset_tok_begin < reset_tok_end) {
+            // Queue contiguous slab resets on PIPE_MTE3 immediately so they drain in parallel with jetty.init() / AIV_METADATA.
+            const auto inactive_combine_input = kWorkspace.combine_input.get_ptr(buffer, (active_bank ^ 1ull) * kWorkspace.combine_bank_elems);
+            vf_fill_sentinel<kRowBytes>(ub_sentinel_reset.template ptr<uint32_t>());
+            notify<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
+            wait<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
+            for (uint32_t reset_slot = 0; reset_slot < kConfig.num_topk; ++ reset_slot) {
+                for (uint32_t tok = reset_tok_begin; tok < reset_tok_end; tok += kMaxInactiveResetSlabRows) {
+                    const uint32_t rows = min(reset_tok_end - tok, kMaxInactiveResetSlabRows);
+                    const uint64_t m_idx = kConfig.get_combine_m_idx(reset_slot, tok);
+                    asc_copy_ub2gm_align(inactive_combine_input + m_idx * kConfig.hidden,
+                                         ub_sentinel_reset.ptr(), rows, kRowBytes,
+                                         asc_store_l2_cache_mode::NOTALLOC_CLEAN, kRowBytes, 0);
+                }
+            }
+        }
+    }
+#if DEEP_GEMM_COMBINE_URMA
+    jetty.init(urma_channels, core_idx);
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;
@@ -1228,33 +1255,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     for (uint32_t i = 0; i < ub_progress_delta.shape_n; ++ i)
         ub_progress_delta.ptr()[i] = i == 0;
     asc_sync_data_barrier(DSB_UB);
-    if constexpr (kLowLatency) {
-        vf_fill_sentinel<kRowBytes>(ub_sentinel_reset.template ptr<uint32_t>());
-        notify<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
-        wait<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
-    }
-    const uint64_t active_bank_elems = active_bank * kWorkspace.combine_bank_elems;
-    const auto inactive_combine_input = kWorkspace.combine_input.get_ptr(buffer, (active_bank ^ 1ull) * kWorkspace.combine_bank_elems);
-    const uint32_t reset_tokens = min(prev_tokens, kConfig.num_max_tokens_per_rank);
-    const uint32_t reset_chunk = ceil_div(reset_tokens, kNumAICores);
-    const uint32_t reset_tok_begin = min(core_idx * reset_chunk, reset_tokens);
-    const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, reset_tokens);
-    uint32_t reset_slot = 0, reset_tok = reset_tok_begin;
-    const auto has_pending_reset = [&]() __aicore__ {
-        return reset_tok_begin < reset_tok_end and reset_slot < kConfig.num_topk;
-    };
-    const auto reset_inactive_slab = [&]() __aicore__ {
-        const uint32_t rows = min(reset_tok_end - reset_tok, kMaxInactiveResetSlabRows);
-        const uint64_t m_idx = kConfig.get_combine_m_idx(reset_slot, reset_tok);
-        asc_copy_ub2gm_align(inactive_combine_input + m_idx * kConfig.hidden,
-                             ub_sentinel_reset.ptr(), rows, kRowBytes,
-                             asc_store_l2_cache_mode::NOTALLOC_CLEAN, kRowBytes, 0);
-        reset_tok += rows;
-        if (reset_tok == reset_tok_end) {
-            reset_tok = reset_tok_begin;
-            ++ reset_slot;
-        }
-    };
     copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
@@ -1878,9 +1878,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms) {
                     close_sched_poll();
                     advance_epilogue(true);
-                } else if (has_pending_reset()) {
-                    // Use idle AIV1 polling cycles (primarily before Dispatch starts) to reset the inactive combine_input bank in contiguous slabs.
-                    reset_inactive_slab();
                 } else {
                     if constexpr (kTimer) {
                         if (not sched_polling) {
@@ -1912,8 +1909,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_epilogue(true);
         if (epi.phase == sched::BlockPhase::kNone)
             advance_epilogue(true);
-        while (has_pending_reset())
-            reset_inactive_slab();
     }
     const auto push_done_ptr = kWorkspace.combine_push_done.get_ptr(buffer);
     bool push_signaled = not kLowLatency;
