@@ -2,6 +2,7 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/urma.hpp>
+#include <deep_gemm/testing/comm_scenarios_layout.hpp>
 #include <kernel_operator.h>
 #include <simt_api/asc_simt.h>
 
@@ -12,10 +13,7 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kCopied{2};
 constexpr PipeEvent<PIPE_S, PIPE_V> kMetadataReady{3};
 constexpr PipeEvent<PIPE_V, PIPE_S> kBuilt{3};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kRetired{7};
-constexpr uint32_t kPayloadOffset = 32768;
-constexpr uint32_t kMaxBytes = 4 * 10240 * 2;
-constexpr uint32_t kTraceWords = 10;
-static_assert(kPayloadOffset + kMaxBytes <= UBSizeBytes);
+static_assert(kUBBytes <= UBSizeBytes);
 
 __aicore__ inline void retire() {
     notify<PIPE_MTE3, PIPE_S>(kRetired);
@@ -203,9 +201,10 @@ __global__ __mix__(0, 1) void run(__gm__ uint8_t* buffer, __gm__ int64_t* offset
                     auto* other_ptr = remote_ptr + segment * segment_bytes;
                     auto* src = kRead ? other_ptr : local_ptr;
                     auto* dst = kRead ? local_ptr : other_ptr;
+                    // PyTorch may leave dirty L2 source lines; this workload must preserve them.
                     copy_gm_to_ub(payload, reinterpret_cast<__gm__ bfloat16_t*>(src),
                                   1, segment_bytes, segment_bytes, segment_bytes,
-                                  asc_load_l2_cache_mode::NOTALLOC_DROP);
+                                  asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
                     notify<PIPE_MTE2, PIPE_MTE3>(kCopied);
                     wait<PIPE_MTE2, PIPE_MTE3>(kCopied);
                     copy_ub_to_gm(reinterpret_cast<__gm__ bfloat16_t*>(dst), payload, 1,
