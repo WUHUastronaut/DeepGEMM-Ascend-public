@@ -93,8 +93,9 @@ class SymmBuffer:
          self.shared_l1_acts, self.shared_l1_acts_sf, self.shared_l2_acts, self.shared_l2_acts_sf,
          self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf,
          self._expert_recv_count) = slice_input_buffers(self.handle)
-        torch.npu.synchronize()
-        dist.barrier(group)
+        if base is None:
+            torch.npu.synchronize()
+            dist.barrier(group)
 
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""
