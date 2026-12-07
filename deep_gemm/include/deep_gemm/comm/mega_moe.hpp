@@ -155,7 +155,6 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
     const uint32_t thread_idx = threadIdx.x;
 
-#if DEEP_GEMM_COMBINE_URMA
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     if constexpr (kLowLatency) {
         if (thread_idx == 0)
@@ -163,9 +162,6 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         asc_syncthreads();
     }
     const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
-#else
-    constexpr uint64_t meta_bank = 0ull;
-#endif
 
     if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
