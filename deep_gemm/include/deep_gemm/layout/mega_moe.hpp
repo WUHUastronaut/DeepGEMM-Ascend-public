@@ -254,7 +254,7 @@ public:
         uint32_t sf_row_stride;
 
         constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols, uint32_t pack = 1):
-            data{offset, num_rows * (num_cols / pack), kNumBufferAlignmentBytes},
+            data{offset, num_rows * num_cols, kNumBufferAlignmentBytes},
             sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes},
             data_row_stride(num_cols / pack), sf_row_stride(ceil_div(num_cols, MX_SF_DIVISOR)) {}
     };
@@ -303,12 +303,11 @@ public:
         Buffer<int64_t> topk_idx;
         Buffer<float> topk_weights;
     } input{
-        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden, config.native_a4 ? 2u : 1u},
+        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden},
         .topk_idx = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
     };
 
-    Buffer<fp8_t> shared_l1_expanded{next_offset, static_cast<uint64_t>(config.native_a4 && config.num_shared_experts ? config.num_max_tokens_per_rank : 0) * config.hidden, kNumBufferAlignmentBytes};
 
     struct {
         FP8Buffer l1_acts;
@@ -341,6 +340,10 @@ public:
     // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
     Buffer<uint32_t> token_dst_metadata{
         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
+
+    // Mode-independent offsets allow both launches to reuse one registered buffer.
+    Buffer<fp8_t> x_A4{next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * (config.hidden / 2), kNumBufferAlignmentBytes};
+    Buffer<int16_t> x_A4_sf{next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_input_sf_pairs, kNumBufferAlignmentBytes};
 
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 

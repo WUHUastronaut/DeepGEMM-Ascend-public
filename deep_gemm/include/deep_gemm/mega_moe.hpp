@@ -1257,10 +1257,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             (is_shared ? kWorkspace.shared_l2_acts : kWorkspace.routed.l2_acts);
         const uint64_t input_m_idx = static_cast<uint64_t>(input_block_idx) * BLOCK_M;
 #if DEEP_GEMM_NATIVE_A4
-        const auto input_stride = is_shared && is_linear1 ? kConfig.hidden : input_layout.data_row_stride;
-        const auto input = is_shared && is_linear1
-            ? kWorkspace.shared_l1_expanded.get_ptr(buffer, input_m_idx * input_stride)
-            : input_layout.data.get_ptr(buffer, input_m_idx * input_stride);
+        const auto input_stride = input_layout.data_row_stride;
+        const auto input = input_layout.data.get_ptr(buffer, input_m_idx * input_stride);
         const auto input_sf = input_layout.sf.get_ptr(buffer, input_m_idx * (is_linear1 ? input_layout.sf_row_stride : num_sf_pairs));
 #else
         const auto input = input_layout.data.get_ptr(buffer, input_m_idx * num_k);
@@ -1322,11 +1320,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
 
                 // Prefetch independent weights before waiting for activations
-#if DEEP_GEMM_NATIVE_A4
-                if (k_idx == 0) {
-#else
                 if (k_idx == 0 and (not is_shared or not is_linear1)) {
-#endif
                     TimerScope<kTimer> trace(timer, is_linear1 ? AIC_GMM1_WAIT : AIC_GMM2_WAIT);
                     comm::wait_for_block<kWorkspace>(buffer, rank_idx,
                                                      is_linear1 ? layout::kDispatched : layout::kLinear1Ready,
@@ -1713,26 +1707,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         copy_ub_to_gm(progress, ub_progress_delta.ptr(), 1, ub_progress_delta.shape_n, kNumUBAlignmentBytes, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
         asc_set_atomic_none();
     };
-
-#if DEEP_GEMM_NATIVE_A4
-    if constexpr (kHasSharedExperts) {
-        auto tmp = ub_pull_token[0].template ptr<uint8_t>();
-        for (uint32_t block = 0; block < num_shared_m_blocks; ++block) {
-            TimerScope<kTimer> expand_trace(timer, AIV_SHARED_INPUT_EXPAND);
-            for (uint32_t m = block * BLOCK_M + core_idx; m < min(num_tokens, (block + 1) * BLOCK_M); m += kNumAICores) {
-                const auto packed = kWorkspace.input.acts.data.get_ptr(buffer, uint64_t{m} * kWorkspace.input.acts.data_row_stride);
-                copy_gm_to_ub(tmp + kConfig.hidden / 2, reinterpret_cast<__gm__ uint8_t*>(packed), 1, kConfig.hidden / 2, kConfig.hidden / 2);
-                asc_sync_pipe(PIPE_ALL);
-                expand_activation_row<kConfig.hidden>(tmp);
-                asc_sync_pipe(PIPE_ALL);
-                auto dst = kWorkspace.shared_l1_expanded.get_ptr(buffer, uint64_t{m} * kConfig.hidden);
-                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(dst), tmp, 1, kConfig.hidden, kWriteThroughShare, kConfig.hidden, kConfig.hidden);
-                asc_sync_pipe(PIPE_ALL);
-            }
-            publish_block_progress(layout::kDispatched, block);
-        }
-    }
-#endif
     const auto num_issued_gemms_ptr = kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx);
 
     struct DispatchPullState {
@@ -1916,7 +1890,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
             copy_gm_to_ub(ub_pull_token[stage_idx],
 #if DEEP_GEMM_NATIVE_A4
-                          kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * row_bytes),
+                          kWorkspace.x_A4.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * row_bytes),
                           rows, row_bytes, src_stride * row_bytes, row_bytes,
 #else
                           kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
@@ -1924,7 +1898,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
                           kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
             copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
+#if DEEP_GEMM_NATIVE_A4
+                          kWorkspace.x_A4_sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
+#else
                           kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
+#endif
                           rows, kConfig.num_input_sf_pairs, src_stride * sf_bytes,
                           kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             // 一个 Full 覆盖整个 MTE2 批次，MTE3 最后归还两份 Empty。
