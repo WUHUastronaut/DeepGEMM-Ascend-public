@@ -1,104 +1,204 @@
-#include <deep_gemm/comm/combine_mte.hpp>
-#include <deep_gemm/layout/mega_moe.hpp>
-
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
-namespace comm = deep_gemm::mega_moe::comm;
-namespace layout = deep_gemm::mega_moe::layout;
-using deep_gemm::UBSizeBytes;
-using deep_gemm::aligned;
-using deep_gemm::kDataBlockBytes;
-using deep_gemm::kNumAICores;
+#include <deep_gemm/comm/combine_mte.hpp>
 
-static void test_perm_bijection_and_dispersion() {
+using namespace deep_gemm;
+using namespace deep_gemm::mega_moe::comm;
+
+static void test_perm_bijection() {
     for (uint32_t count = 1; count <= 32; ++count) {
-        const uint32_t stride = comm::combine_mte_perm_stride(count);
-        assert(stride >= 1 && (count == 1 || stride < count));
-        assert(comm::combine_mte_gcd(stride, count) == 1);
+        const uint32_t stride = combine_mte_perm_stride(count);
+        assert(combine_mte_gcd(stride, count) == 1);
         for (uint32_t rank = 0; rank < 64; ++rank) {
-            for (uint32_t block = 0; block < 8; ++block) {
-                std::vector<uint32_t> seen(count, 0);
-                uint32_t idx = comm::combine_mte_perm_start(rank, block, count);
+            for (uint32_t blk = 0; blk < 6; ++blk) {
+                std::vector<uint8_t> seen(count, 0);
+                uint32_t idx = combine_mte_perm_start(rank, blk, count);
+                assert(idx < count);
                 for (uint32_t step = 0; step < count; ++step) {
-                    assert(idx < count);
-                    ++seen[idx];
+                    assert(seen[idx] == 0);
+                    seen[idx] = 1;
                     idx += stride;
                     if (idx >= count)
                         idx -= count;
                 }
-                for (uint32_t c : seen)
-                    assert(c == 1);
+                for (uint32_t i = 0; i < count; ++i)
+                    assert(seen[i] == 1);
             }
         }
     }
-    // Consecutive ranks start at distinct positions within a multi-row block.
-    assert(comm::combine_mte_perm_start(0, 0, 8) != comm::combine_mte_perm_start(1, 0, 8));
-    assert(comm::combine_mte_perm_start(0, 0, 4) != comm::combine_mte_perm_start(1, 0, 4));
 }
 
-static void test_ub_sizing_and_overlap_budget() {
-    constexpr uint32_t kMaxOwned = layout::BLOCK_M / kNumAICores;
-    static_assert(kMaxOwned == 8);
-    // EP64 H=5120 BF16 AIV1 layout before ub_push_token:
-    // accum(128 KiB) + weights(512 B) + output_sf(1024 B) + pull_token(15 KiB) +
-    // pull_sf(480 B) + offsets(512 B) + progress_delta(32 B) = 148,992 B.
-    constexpr uint32_t kRowBytes5120 = 5120 * 2;
-    constexpr uint32_t kProgressDeltaAddr = 148960;
-    constexpr uint32_t kPushBaseAddr = 148992;
-    constexpr uint32_t kAvail5120 = UBSizeBytes - kPushBaseAddr;
-    constexpr uint32_t kBlocks5120 = comm::combine_mte_meta_cache_blocks(kAvail5120, kRowBytes5120, 3, kMaxOwned);
-    static_assert(kBlocks5120 == 64);
-    constexpr uint32_t kCacheBytes5120 = aligned(kBlocks5120 * kMaxOwned * static_cast<uint32_t>(sizeof(uint32_t)), kDataBlockBytes);
-    static_assert(kCacheBytes5120 == 2048);
-    constexpr uint32_t kPushStages5120 = comm::combine_mte_push_stages(kAvail5120, kRowBytes5120, kCacheBytes5120, 32);
-    static_assert(kPushStages5120 == 10);
-    static_assert(kPushBaseAddr + kPushStages5120 * kRowBytes5120 + kCacheBytes5120 <= UBSizeBytes);
-
-    // Sentinel low-UB overlap fits 2 full 70 KiB stages strictly below ub_progress_delta (148,960 B).
-    constexpr uint32_t kSentinelBase = 512 + 16 * (32 + 6 * 32);
-    static_assert(kSentinelBase == 4096);
-    constexpr uint32_t kReduceStageBytes = (6 + 1) * kRowBytes5120;
-    static_assert(kSentinelBase + 2 * kReduceStageBytes <= kProgressDeltaAddr);
-
-    // Tight UB fallback: when remaining UB barely fits 3 push stages, metadata cache gracefully drops to 0.
-    constexpr uint32_t kRowBytes8192 = 8192 * 2;
-    constexpr uint32_t kTightAvail = 3 * kRowBytes8192 + 128;
-    static_assert(comm::combine_mte_meta_cache_blocks(kTightAvail, kRowBytes8192, 3, kMaxOwned) == 0);
-    static_assert(comm::combine_mte_push_stages(kTightAvail, kRowBytes8192, 0, 32) == 3);
+static void test_ready_block_batch_bijection() {
+    for (uint32_t count = 1; count <= kCombineMteReadyBatchMaxBlocks; ++count) {
+        for (uint32_t rank = 0; rank < 64; ++rank) {
+            std::vector<uint8_t> seen(count, 0);
+            for (uint32_t step = 0; step < count; ++step) {
+                const uint32_t rel = combine_mte_ready_block_offset(rank, count, step);
+                assert(rel < count);
+                assert(seen[rel] == 0);
+                seen[rel] = 1;
+            }
+            for (uint32_t i = 0; i < count; ++i)
+                assert(seen[i] == 1);
+            assert(combine_mte_ready_block_offset(rank, count, 0) == rank % count);
+        }
+    }
 }
 
-static void test_burst_row_coverage() {
-    for (uint32_t valid_m : {0u, 1u, 17u, 32u, 64u, 97u, 128u, 255u, 256u}) {
-        for (uint32_t max_burst : {3u, 8u, 10u}) {
+static void test_64aiv_bijection_and_balance() {
+    const uint32_t valid_ms[] = {1, 7, 17, 31, 32, 33, 63, 64, 65, 127, 128, 200, 255, 256};
+    for (uint32_t valid_m : valid_ms) {
+        for (uint32_t blk = 0; blk < 16; ++blk) {
+            std::vector<uint8_t> seen(valid_m, 0);
             for (uint32_t core = 0; core < kNumAICores; ++core) {
-                std::vector<uint32_t> visited(valid_m, 0);
-                uint32_t row = core;
-                while (row < valid_m) {
-                    const uint32_t burst = comm::combine_mte_burst_rows(row, valid_m, kNumAICores, max_burst);
-                    assert(burst >= 1 && burst <= max_burst);
-                    const uint32_t stride = comm::combine_mte_perm_stride(burst);
-                    uint32_t perm = comm::combine_mte_perm_start(core, valid_m, burst);
-                    for (uint32_t k = 0; k < burst; ++k) {
-                        const uint32_t m = row + perm * kNumAICores;
-                        assert(m < valid_m && m % kNumAICores == core);
-                        ++visited[m];
+                for (uint32_t sub = 0; sub < 2; ++sub) {
+                    const uint32_t first = combine_mte_64aiv_first_row(core, sub, blk);
+                    assert(first < kNumAIVs);
+                    assert(first % kNumAICores == core);
+                    const uint32_t rows = combine_mte_burst_rows(first, valid_m, kNumAIVs, 256 / kNumAIVs);
+                    const uint32_t stride = combine_mte_perm_stride(rows);
+                    uint32_t perm = combine_mte_perm_start(core + sub, blk, rows);
+                    for (uint32_t k = 0; k < rows; ++k) {
+                        const uint32_t r = first + perm * kNumAIVs;
+                        assert(r < valid_m);
+                        assert(r % kNumAICores == core);
+                        assert(seen[r] == 0);
+                        seen[r] = 1;
                         perm += stride;
-                        if (perm >= burst)
-                            perm -= burst;
+                        if (perm >= rows)
+                            perm -= rows;
                     }
-                    row += burst * kNumAICores;
                 }
-                for (uint32_t m = 0; m < valid_m; ++m)
-                    assert(visited[m] == (m % kNumAICores == core ? 1u : 0u));
             }
+            for (uint32_t r = 0; r < valid_m; ++r)
+                assert(seen[r] == 1);
         }
     }
+
+    // Verify exact uniform 64-AIV balance for EP64 balanced shapes (6 experts/rank -> 6 M-blocks)
+    const uint32_t batch_sizes[] = {32, 64, 128, 256};
+    for (uint32_t bs : batch_sizes) {
+        uint32_t counts[kNumAIVs]{};
+        for (uint32_t blk = 0; blk < 6; ++blk) {
+            for (uint32_t core = 0; core < kNumAICores; ++core) {
+                for (uint32_t sub = 0; sub < 2; ++sub) {
+                    const uint32_t first = combine_mte_64aiv_first_row(core, sub, blk);
+                    const uint32_t rows = combine_mte_burst_rows(first, bs, kNumAIVs, 256 / kNumAIVs);
+                    counts[2 * core + sub] += rows;
+                }
+            }
+        }
+        const uint32_t expected_per_aiv = (bs * 6) / kNumAIVs;
+        for (uint32_t aiv = 0; aiv < kNumAIVs; ++aiv)
+            assert(counts[aiv] == expected_per_aiv);
+    }
+}
+
+static void test_ub_sizing_h5120() {
+    // AIV1 UB for H=5120, BF16, num_ranks=64, BLOCK_M=256, kNumAICores=32
+    constexpr uint32_t kAccum = 2 * 128 * 256 * 2;
+    constexpr uint32_t kRouteW = 128 * 4;
+    constexpr uint32_t kOutSF = 2 * 2 * 128 * 2;
+    constexpr uint32_t kPullTok = 3 * 5120;
+    constexpr uint32_t kPullSF = 3 * aligned((5120 / 64) * 2u, 32u);
+    constexpr uint32_t kOffsets = aligned(kAccum + kRouteW + kOutSF + kPullTok + kPullSF, 32u);
+    constexpr uint32_t kProgressDelta = aligned(kOffsets + 64 * 8u, 32u);
+    constexpr uint32_t kPushBase = kProgressDelta + 32u;
+    constexpr uint32_t kRowBytes = 5120 * 2u;
+    constexpr uint32_t kAvail = UBSizeBytes - kPushBase;
+    constexpr uint32_t kMaxOwned = 256 / kNumAICores;
+
+    constexpr uint32_t kCacheBlocks = combine_mte_meta_cache_blocks(kAvail, kRowBytes, 3, kMaxOwned);
+    static_assert(kCacheBlocks == kCombineMetaCacheMaxBlocks);
+    constexpr uint32_t kCacheBytes = aligned(kCacheBlocks * kMaxOwned * 4u, kDataBlockBytes);
+    static_assert(kCacheBytes == 2048u);
+    constexpr uint32_t kStages = combine_mte_push_stages(kAvail, kRowBytes, kCacheBytes, 32);
+    static_assert(kStages == 10u);
+    static_assert(kPushBase + kStages * kRowBytes + kCacheBytes <= UBSizeBytes);
+
+    // Low-UB sentinel reduce overlap budget on AIV1: 4 KiB header + 2 * 70 KiB = 144 KiB <= ub_progress_delta.addr
+    constexpr uint32_t kSentinelBase = 512 + 16 * (aligned(6 * 4u, 32u) + 6 * 32u);
+    static_assert(kSentinelBase == 4096u);
+    constexpr uint32_t kTwoReduceStages = 2 * 7 * kRowBytes;
+    static_assert(kSentinelBase + kTwoReduceStages <= kProgressDelta);
+
+    // AIV0 UB layout for H=5120, BF16, num_ranks=64 (overlap enabled)
+    constexpr uint32_t kAiv0OverlapEnd = aligned(kSentinelBase + kTwoReduceStages, kDataBlockBytes);
+    static_assert(kAiv0OverlapEnd == 147456u);
+    constexpr auto kAiv0 = combine_mte_aiv0_layout(
+        UBSizeBytes, kRowBytes, 256 * 4u, 64 * 8u, kAiv0OverlapEnd, true, 3, 32);
+    static_assert(kAiv0.overlap_reduce);
+    static_assert(kAiv0.push_base == kAiv0OverlapEnd);
+    static_assert(kAiv0.meta_blocks == kCombineMteReadyBatchMaxBlocks);
+    static_assert(kAiv0.push_stages == 10u);
+    static_assert(kAiv0.push_base + kAiv0.push_stages * kRowBytes <= kAiv0.meta_addr);
+    static_assert(kAiv0.meta_addr + kAiv0.meta_blocks * 1024u <= kAiv0.offsets_addr);
+    static_assert(kAiv0.offsets_addr + 512u <= UBSizeBytes);
+
+    // AIV0 non-overlap layout (e.g. RMSNorm or timer=1)
+    constexpr auto kAiv0Full = combine_mte_aiv0_layout(
+        UBSizeBytes, kRowBytes, 256 * 4u, 64 * 8u, UBSizeBytes, false, 3, 32);
+    static_assert(!kAiv0Full.overlap_reduce);
+    static_assert(kAiv0Full.push_base == 0u);
+    static_assert(kAiv0Full.meta_blocks == kCombineMteReadyBatchMaxBlocks);
+    static_assert(kAiv0Full.push_stages == 24u);
+    static_assert(kAiv0Full.push_base + kAiv0Full.push_stages * kRowBytes <= kAiv0Full.meta_addr);
+
+    // H=7168, BF16: fits full 8-block metadata + 3 push stages above 2 reduce stages
+    constexpr uint32_t kH7168Row = 7168 * 2u;
+    constexpr uint32_t kH7168OverlapEnd = aligned(kSentinelBase + 2 * 7 * kH7168Row, kDataBlockBytes);
+    constexpr auto kAiv0H7168 = combine_mte_aiv0_layout(
+        UBSizeBytes, kH7168Row, 256 * 4u, 64 * 8u, kH7168OverlapEnd, true, 3, 32);
+    static_assert(kAiv0H7168.overlap_reduce);
+    static_assert(kAiv0H7168.push_base == kH7168OverlapEnd);
+    static_assert(kAiv0H7168.meta_blocks == kCombineMteReadyBatchMaxBlocks);
+    static_assert(kAiv0H7168.push_stages == 3u);
+    static_assert(kAiv0H7168.push_base + kAiv0H7168.push_stages * kH7168Row <= kAiv0H7168.meta_addr);
+
+    // Mid-tight UB: 8-block meta doesn't fit with 3 stages, falls back to 1-block meta while preserving overlap
+    constexpr auto kAiv0Meta1 = combine_mte_aiv0_layout(
+        UBSizeBytes, kH7168Row, 256 * 4u, 64 * 8u, 212000u, true, 3, 32);
+    static_assert(kAiv0Meta1.overlap_reduce);
+    static_assert(kAiv0Meta1.meta_blocks == 1u);
+    static_assert(kAiv0Meta1.push_stages == 3u);
+    static_assert(kAiv0Meta1.push_base + kAiv0Meta1.push_stages * kH7168Row <= kAiv0Meta1.meta_addr);
+
+    // Very tight UB (H=8192, BF16): overlap doesn't fit >= 3 push stages -> falls back to full UB
+    constexpr uint32_t kH8192Row = 8192 * 2u;
+    constexpr uint32_t kH8192OverlapEnd = aligned(kSentinelBase + 2 * 7 * kH8192Row, kDataBlockBytes);
+    constexpr auto kAiv0H8192 = combine_mte_aiv0_layout(
+        UBSizeBytes, kH8192Row, 256 * 4u, 64 * 8u, kH8192OverlapEnd, true, 3, 32);
+    static_assert(!kAiv0H8192.overlap_reduce);
+    static_assert(kAiv0H8192.push_base == 0u);
+    static_assert(kAiv0H8192.push_stages >= 3u);
+    static_assert(kAiv0H8192.push_base + kAiv0H8192.push_stages * kH8192Row <= kAiv0H8192.meta_addr);
+
+    // Tight AIV1 UB fallback still keeps >= 3 push stages
+    static_assert(combine_mte_meta_cache_blocks(3 * kRowBytes + 512, kRowBytes, 3, kMaxOwned) == kCombineMetaCacheFallbackBlocks);
+    static_assert(combine_mte_meta_cache_blocks(3 * kRowBytes, kRowBytes, 3, kMaxOwned) == 0u);
+}
+
+static void test_burst_rows() {
+    assert(combine_mte_burst_rows(0, 32, 32, 10) == 1);
+    assert(combine_mte_burst_rows(31, 32, 32, 10) == 1);
+    assert(combine_mte_burst_rows(32, 32, 32, 10) == 0);
+    assert(combine_mte_burst_rows(0, 128, 32, 10) == 4);
+    assert(combine_mte_burst_rows(0, 256, 32, 10) == 8);
+    assert(combine_mte_burst_rows(0, 256, 32, 3) == 3);
+    assert(combine_mte_burst_rows(0, 256, 64, 4) == 4);
+    assert(combine_mte_burst_rows(32, 64, 64, 4) == 1);
+    assert(combine_mte_burst_rows(32, 32, 64, 4) == 0);
 }
 
 int main() {
-    test_perm_bijection_and_dispersion();
-    test_ub_sizing_and_overlap_budget();
-    test_burst_row_coverage();
+    test_perm_bijection();
+    test_ready_block_batch_bijection();
+    test_64aiv_bijection_and_balance();
+    test_ub_sizing_h5120();
+    test_burst_rows();
+    std::printf("combine_mte_cpu: PASS\n");
+    return 0;
 }
