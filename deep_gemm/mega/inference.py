@@ -127,6 +127,14 @@ class SymmBuffer:
     def expert_recv_count(self) -> torch.Tensor:
         return self._expert_recv_count
 
+    def mhc_outputs(self, num_tokens: int, *, use_a4: bool = False):
+        """Row-major mHC outputs backed by this buffer. Forward y_fp4 as MegaMoE x_A4."""
+        if not 0 <= num_tokens <= self.num_max_tokens_per_rank:
+            raise ValueError("num_tokens exceeds the symmetric buffer capacity")
+        return dict(y_fp8=self.x[:num_tokens], y_fp8_routed_sf=self.x_sf[:num_tokens],
+                    y_fp4=self.x_A4[:num_tokens] if use_a4 else None,
+                    y_routed_sf=self.x_A4_sf[:num_tokens] if use_a4 else None)
+
     def transform_weights(self, l1_weights, l2_weights):
         """Prepare routed or shared weights for the dtype of this buffer."""
         return transform_weights_for_mega_moe(l1_weights, l2_weights, input_dtype=self.input_dtype)

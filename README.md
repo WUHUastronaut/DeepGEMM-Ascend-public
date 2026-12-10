@@ -174,9 +174,9 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
-#### 按激活 dtype 选择 A4W4 或 A8W4
+#### 串接 mHC 和 MegaMoE
 
-对称缓冲区需要在上游写入前确定大小。已有量化输入时传入其实际 dtype。从 mHC 直接生产输入时，所有 rank 选择同一个输出 dtype。在模型初始化阶段为每种启用的格式准备一次缓冲区和权重。
+共享专家始终读取 mHC 生成的 MXFP8 激活及其 scale。所有 rank 使用相同的路由激活格式，并在初始化时为该格式准备权重。
 
 ```python
 dtype = torch.int8 if use_mxfp4 else torch.float8_e4m3fn
@@ -185,15 +185,15 @@ buf = deep_gemm.SymmBuffer(group, experts, capacity, topk, hidden, intermediate,
 w1, w2 = buf.transform_weights(raw_w1, raw_w2)
 shared_w1, shared_w2 = buf.transform_weights(raw_shared_w1, raw_shared_w2)
 
-quant_output = "y_fp4" if buf.x.dtype == torch.int8 else "y_fp8"
-deep_gemm.mega_mhc(**mhc_args, **{quant_output: buf.x[:tokens]},
-                   y_routed_sf=buf.x_sf[:tokens])
+quant = buf.mhc_outputs(tokens, use_a4=use_mxfp4)
+deep_gemm.mega_mhc(**mhc_args, **quant)
 buf.topk_idx[:tokens].copy_(expert_ids)
 buf.topk_weights[:tokens].copy_(routing_weights)
-deep_gemm.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2)
+deep_gemm.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
+                           x_A4=quant["y_fp4"])
 ```
 
-A4 的 `torch.int8` 为两个 E2M1 值打包成一字节，形状为 `[T,H/2]`。A8 的输入为 `float8_e4m3fn [T,H]`。两者的 routed SF 均为连续的 `int16 [T,H/64]`。切换时选用相应缓冲区及从原始 W4 权重生成的配套权重，因两条路径的权重 NZ 排布和 scale 补偿不同。共享专家使用 FP8 计算。历史调用省略 `input_dtype` 时使用 A8。
+`y_fp4=None` 时，路由专家走 A8W4。传入 FP4 输出时，mHC 一次生成两份激活，路由专家走 A4W4。FP8 为 `[T,H]`，打包 FP4 为 `[T,H/2]`，各自使用独立的行主序 `int16 [T,H/64]` scale。两份输出直接写入注册缓冲区。
 
 #### 在主节点一键测真实 EP64 MegaMoE
 

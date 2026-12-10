@@ -231,10 +231,10 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
                 asc_select(inv_scale_bits, zero, inv_scale_bits, zero_peak);
             } else {
                 asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);
-                asc_add_scalar(bits[0], bits[0], 0x003fffffu, pair_mask_b32);
+                asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);
                 asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
                 asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
-                               reinterpret_cast<vector_int32_t&>(bits[0]), -0x01000000, pair_mask_b32);
+                               reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);
                 asc_min_scalar(bits[0], bits[0], 0x7f000000u, pair_mask_b32);
                 asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
             }
@@ -244,8 +244,8 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_mul(value[pair_idx], value[pair_idx], reinterpret_cast<vector_float&>(inv_scale_bits), pair_mask_b32);
 
 #if DEEP_GEMM_NATIVE_A4
-            round_to_e2m1(value[pair_idx], pair_mask_b32);
             if constexpr (kApplyRouteWeight) {
+                round_to_e2m1(value[pair_idx], pair_mask_b32);
                 vector_float mag;
                 vector_uint32_t code, sign, one, zero;
                 vector_bool half, is_zero;
