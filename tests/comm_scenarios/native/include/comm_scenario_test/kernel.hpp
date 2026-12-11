@@ -10,16 +10,46 @@ namespace comm_scenario_test {
 using namespace deep_gemm;
 
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kWqeDone{0};
-constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kCopied{2};
+constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kMemLoaded{0};
+constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kMemSlotReady{0};
 constexpr PipeEvent<PIPE_S, PIPE_V> kMetadataReady{3};
 constexpr PipeEvent<PIPE_V, PIPE_S> kBuilt{3};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kRetired{7};
+constexpr uint32_t kMemSlots = 8;
+constexpr uint32_t kMemSlotBytes = 11 * 1024;
 static_assert(kUBBytes <= UBSizeBytes);
+static_assert(kMemSlots <= kNumPipeEvents and kMemSlots * kMemSlotBytes <= kUBBytes);
 
 __aicore__ inline void retire() {
     notify<PIPE_MTE3, PIPE_S>(kRetired);
     wait<PIPE_MTE3, PIPE_S>(kRetired);
     asc_sync_data_barrier(DSB_DDR);
+}
+
+__aicore__ inline void copy_mem_chunk(__gm__ uint8_t* src, __gm__ uint8_t* dst, uint32_t bytes,
+                                     ub_ptr<bfloat16_t> payload, uint32_t event_index) {
+    // PyTorch may leave dirty L2 source lines; preserve them on the read path.
+    copy_gm_to_ub(payload, reinterpret_cast<__gm__ bfloat16_t*>(src),
+                  1, bytes, bytes, bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+    notify<PIPE_MTE2, PIPE_MTE3>(kMemLoaded, event_index);
+    wait<PIPE_MTE2, PIPE_MTE3>(kMemLoaded, event_index);
+    copy_ub_to_gm(reinterpret_cast<__gm__ bfloat16_t*>(dst), payload, 1,
+                  bytes / sizeof(bfloat16_t), bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+}
+
+__aicore__ inline void copy_mem_pipelined(__gm__ uint8_t* src, __gm__ uint8_t* dst, uint32_t bytes,
+                                         uint32_t& slot) {
+    // Pure MTE has no jetty state in UB. Large contiguous copies span multiple slots.
+    for (uint32_t offset = 0; offset < bytes;) {
+        const uint32_t remaining = bytes - offset;
+        const uint32_t chunk = remaining < kMemSlotBytes ? remaining : kMemSlotBytes;
+        const ub_ptr<bfloat16_t> payload(1, kMemSlotBytes / sizeof(bfloat16_t), slot * kMemSlotBytes);
+        wait<PIPE_MTE3, PIPE_MTE2>(kMemSlotReady, slot);
+        copy_mem_chunk(src + offset, dst + offset, chunk, payload, slot);
+        notify<PIPE_MTE3, PIPE_MTE2>(kMemSlotReady, slot);
+        slot = (slot + 1) % kMemSlots;
+        offset += chunk;
+    }
 }
 
 // The two builders assemble the same native ABI through different execution
@@ -136,11 +166,16 @@ __global__ __mix__(0, 1) void run(__gm__ uint8_t* buffer, __gm__ int64_t* offset
     auto* record = trace + core * kTraceWords;
     for (uint32_t word = 0; word < kTraceWords; ++word)
         asc_store_dev(record + word, int64_t{-1});
+    const bool mem_only = channels == nullptr;
     bool use_urma = false;
-    for (uint32_t i = first; i < end; ++i) {
-        const auto op = operations + i * 6;
-        if (asc_load_dev(op) == 0 and (force_urma or asc_load_dev(op + 1) / 8 != rank / 8))
-            use_urma = true;
+    if (mem_only) {
+        notify<PIPE_MTE3, PIPE_MTE2, kMemSlots>(kMemSlotReady);
+    } else {
+        for (uint32_t i = first; i < end; ++i) {
+            const auto op = operations + i * 6;
+            if (asc_load_dev(op) == 0 and (force_urma or asc_load_dev(op + 1) / 8 != rank / 8))
+                use_urma = true;
+        }
     }
     constexpr ub_ptr<uint8_t> state_storage(1, sizeof(urma::State<kRanks>), 0);
     constexpr uint32_t wqe_offset = (sizeof(urma::State<kRanks>) + 31) / 32 * 32;
@@ -160,6 +195,7 @@ __global__ __mix__(0, 1) void run(__gm__ uint8_t* buffer, __gm__ int64_t* offset
         asc_store_dev(record + 3, int64_t(state->completed));
     }
     constexpr ub_ptr<bfloat16_t> payload(1, kMaxBytes / 2, kPayloadOffset);
+    uint32_t mem_slot = 0;
     const uint64_t start = asc_get_system_cycle();
     for (uint32_t i = first; i < end; ++i) {
         const auto op = operations + i * 6;
@@ -204,18 +240,15 @@ __global__ __mix__(0, 1) void run(__gm__ uint8_t* buffer, __gm__ int64_t* offset
                     auto* other_ptr = remote_ptr + segment * segment_bytes;
                     auto* src = kRead ? other_ptr : local_ptr;
                     auto* dst = kRead ? local_ptr : other_ptr;
-                    // PyTorch may leave dirty L2 source lines; this workload must preserve them.
-                    copy_gm_to_ub(payload, reinterpret_cast<__gm__ bfloat16_t*>(src),
-                                  1, segment_bytes, segment_bytes, segment_bytes,
-                                  asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-                    notify<PIPE_MTE2, PIPE_MTE3>(kCopied);
-                    wait<PIPE_MTE2, PIPE_MTE3>(kCopied);
-                    copy_ub_to_gm(reinterpret_cast<__gm__ bfloat16_t*>(dst), payload, 1,
-                                  segment_bytes / 2, segment_bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-                    retire();
+                    if (mem_only) {
+                        copy_mem_pipelined(src, dst, segment_bytes, mem_slot);
+                    } else {
+                        copy_mem_chunk(src, dst, segment_bytes, payload, 2);
+                        retire();
+                    }
                 }
             }
-        } else if (kind == 1) {
+        } else if (kind == 1 and not mem_only) {
             retire();
             if (use_urma)
                 jetty.commit();
@@ -225,6 +258,8 @@ __global__ __mix__(0, 1) void run(__gm__ uint8_t* buffer, __gm__ int64_t* offset
             retire();
         }
     }
+    if (mem_only)
+        wait<PIPE_MTE3, PIPE_MTE2, kMemSlots>(kMemSlotReady);
     wait<PIPE_MTE3, PIPE_S>(kWqeDone, 0);
     wait<PIPE_MTE3, PIPE_S>(kWqeDone, 1);
     if (use_urma) {

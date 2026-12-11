@@ -93,6 +93,36 @@ class WorkloadTest(unittest.TestCase):
                     if op[0] == COPY and mode != 'flat64p':
                         self.assertEqual(op[1] // 32, int(current_stage >= 3))
 
+    def test_paced_clos_batch_limits_wqes_per_doorbell(self):
+        flags = ['--list', '--suite', 'paced', '--plane', 'clos_only', '--bs', '512',
+                 '--direction', 'write', '--dtype', 'bf16', '--pack', '2', '--mode', 'group32p',
+                 '--jetties', '24:8', '--pause-us', '10', '--wait-stages', '1']
+        plans_by_batch = []
+        peaks = []
+        for batch in (4, 32):
+            cases = list(selected(parser().parse_args(flags + ['--batch', str(batch)])))
+            self.assertEqual(len(cases), 1)
+            c = cases[0]
+            self.assertEqual((c.plane, c.batch), ('clos_only', batch))
+            plan = plans(c)[0]
+            plans_by_batch.append([op for op in plan['operations'] if op[0] != COMMIT])
+            submitted = []
+            for start, end in zip(plan['bounds'], plan['bounds'][1:]):
+                pending = 0
+                for op in plan['operations'][start:end]:
+                    if op[0] == COPY:
+                        pending += 1
+                    elif op[0] == COMMIT:
+                        self.assertIn(pending, range(1, batch + 1))
+                        submitted.append(pending)
+                        pending = 0
+                    elif op[0] == DRAIN:
+                        self.assertEqual(pending, 0)
+            peaks.append(max(submitted))
+        self.assertEqual(plans_by_batch[0], plans_by_batch[1])
+        self.assertEqual(peaks[0], 4)
+        self.assertGreater(peaks[1], peaks[0])
+
     def test_sgl_read_write_and_gaps(self):
         for direction in ('read', 'write'):
             for builder in ('simt', 'simd'):

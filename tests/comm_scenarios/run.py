@@ -43,7 +43,8 @@ def parser():
     p.add_argument('--plane', choices=('clos_only', 'fullmesh_only', 'clos_fullmesh'))
     p.add_argument('--mode', choices=('flat64p', 'group32p', 'group32p_nodrain'))
     p.add_argument('--pack', type=int, choices=range(1, 5))
-    p.add_argument('--batch', type=int, choices=(4, 8, 16, 32))
+    p.add_argument('--batch', type=int, choices=(4, 8, 16, 32),
+                   help='maximum WQEs per SQ doorbell for bandwidth, controls, and paced clos_only URMA')
     p.add_argument('--pause-us', type=int, nargs='+')
     p.add_argument('--wait-stages', type=int, nargs='+')
     p.add_argument('--scope', choices=('peer', 'expert_peer'))
@@ -69,10 +70,12 @@ def selected(args):
     for name in ('pause_us', 'wait_stages', 'read_working_set_mib'):
         if getattr(args, name) is not None:
             axes[name] = getattr(args, name)
-    # The source paced runner used single-SGE only; allow the native builders
-    # as explicit selections without filtering away its entire matrix.
-    if args.suite == 'paced' and 'builder' in filters:
-        axes['builder'] = [filters.pop('builder')]
+    if args.suite == 'paced':
+        # Apply explicit builders and CLOS-only batching to the existing paced matrix.
+        overrides = ('builder', 'plane', 'batch') if args.plane == 'clos_only' else ('builder',)
+        for name in overrides:
+            if name in filters:
+                axes[name] = [filters.pop(name)]
     choices = [dict(zip(axes, values), hidden=args.hidden) for values in product(*axes.values())]
     if args.list or args.matrix:
         seen = set()

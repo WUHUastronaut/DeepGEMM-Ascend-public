@@ -38,7 +38,8 @@ python3 -m unittest discover -s tests/comm_scenarios -p 'test_*.py' -v
 - expert rank 发起 WRITE，将数据写向 token 来源 rank；expert rank 发起 READ，从 token 来源 rank 拉取。源行、目标行和发起方保持旧用例的含义。
 - `--scope expert_peer` 保持 expert M-block/peer 合包边界，`peer` 允许跨该边界合包。预聚合把跨机目标映射到节点 gateway，未构造数值归约算子。
 - `--sge-layout auto` 在普通场景中使用连续 SGE，在 probe 中使用离散 SGE。`contiguous` 和 `discrete` 可显式指定；离散 SGE 本地段间安排保护行，远端范围连续。
-- `--wait-stages N` 每累计 N+1 个 stage 提交一次，阶段末剩余部分也提交。group32p 的本组/另一组之间安排 drain；group32p_nodrain 保持连续计划。分组 paced 要求 BS >= 256。
+- paced 中 `--wait-stages N` 每累计 N+1 个 stage 提交一次，阶段末剩余部分也提交。选择 `--plane clos_only` 时，每条 SQ 累计到 `--batch` 条 WQE 就提交，余量按上述边界提交。group32p 的本组/另一组之间安排 drain；group32p_nodrain 保持连续计划。分组 paced 要求 BS >= 256。
+- 纯 MTE 用例轮换 8 个 UB 槽位，每个槽位 11 KiB，超过槽位大小的连续数据分段搬运。MTE3 完成写回后，MTE2 才复用该槽，分组和轮次的 drain 等待所有写回完成。
 - `--jetties native` 描述原生 owner 策略。`48_16`、`24_24`、`16_16`、`16_8`、`8_8`、`16_0` 或 `SIX:TWO` 描述指定的六口/两口 owner 数；SIX > 0、TWO >= 0、总数 <= 64。计划对跨机任务使用随 rank 错开的 3:1 序列，再分配到对应端点的 owner；`16_0` 全走六口。
 - READ benchmark 矩阵默认构造超过 128 MiB 的最小源工作集，计算对称槽位数和总地址范围。单个计划和 probe 默认一个槽位；`--read-working-set-mib 0 128` 可列出两种配置。这里只计算地址，没有分配或访问这片设备内存。
 
@@ -50,7 +51,7 @@ passed/failed/unsupported；有失败时，在整个矩阵跑完后返回退出�
 单例 `--run` 保持失败即报错。设备崩溃、通信超时、编译或初始化异常仍终止运行，
 以免在已损坏或 rank 不同步的状态中继续；这里没有增加进程重启或额外协调服务。
 `--bs`、`--direction`、`--pack` 等选项过滤矩阵；jetty、SGE 布局、pause、wait 和 READ 工作集选项接受多个值，展开配置组合。
-paced 默认矩阵使用 single builder，显式选择 SIMT/SIMD 也可构造。`--plan` 每个选项只能选择一个值。
+paced 默认矩阵使用 single builder，显式选择 SIMT/SIMD 也可构造。使用 `--plane clos_only` 可在矩阵中选择纯 URMA，并指定 `--batch`。`--plan` 每个选项只能选择一个值。
 
 ```bash
 # 查看 READ、连续/离散 SGE、多配比与不同 stage 合批组合。

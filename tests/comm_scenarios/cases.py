@@ -256,13 +256,21 @@ def plans(c):
                 if c.suite == 'paced':
                     begin = phase * (c.stages // 2) if phase is not None else 0
                     end = begin + c.stages // 2 if phase is not None else c.stages
+                    limit_doorbell = c.plane == 'clos_only'
+                    pending = 0
                     for stage in range(begin, end):
                         operations.append((WAIT, 0, 0, 0, 0, stage))
                         for _, st, peer, local, remote, n in selected:
                             if st == stage:
                                 operations.append(_copy(c, peer, local, remote, n, source_rows))
-                        if (stage - begin + 1) % (c.wait_stages + 1) == 0 or stage + 1 == end:
+                                pending += 1
+                                if limit_doorbell and pending == c.batch:
+                                    operations.append((COMMIT, 0, 0, 0, 0, 0))
+                                    pending = 0
+                        group_end = (stage - begin + 1) % (c.wait_stages + 1) == 0 or stage + 1 == end
+                        if group_end and (pending or not limit_doorbell):
                             operations.append((COMMIT, 0, 0, 0, 0, 0))
+                            pending = 0
                 else:
                     pending = 0
                     token_batch = (8 if c.pack == 1 else 16) if c.suite == 'grouped' else None
