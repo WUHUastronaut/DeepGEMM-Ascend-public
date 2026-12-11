@@ -346,11 +346,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 refill_one();
 
             // Continuous 3-stage ring pipeline (MTE2 || V || MTE3) with per-stage V->S checks and zero batch-drain bubbles.
-#if DEEP_GEMM_COMBINE_URMA
+            // MTE and URMA both publish aligned 512B chunks atomically.
             constexpr bool kCheck512BOnly = (kRowBytes % 512 == 0);
-#else
-            constexpr bool kCheck512BOnly = false;
-#endif
             uint32_t ring_item[kPreloadStages];
             uint32_t ring_stage[kPreloadStages];
             uint32_t ring_head = 0, ring_tail = 0, ring_count = 0;
@@ -784,13 +781,9 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 wait<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
                 const auto inactive_combine_input = kWorkspace.combine_input.get_ptr(buffer, (active_bank ^ 1ull) * kWorkspace.combine_bank_elems);
                 constexpr uint32_t kResetRowBytes = kWorkspace.combine_geometry.hidden * sizeof(bfloat16_t);
-#if DEEP_GEMM_COMBINE_URMA
+                // Rearm the tail of each atomic chunk, using the base workspace geometry.
                 constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kResetRowBytes % 512 == 0) ? 512u : static_cast<uint32_t>(sizeof(vector_uint32_t));
                 constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kResetRowBytes % 512 == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
-#else
-                constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kResetRowBytes % kL2SectorBytes == 0) ? kL2SectorBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
-                constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kResetRowBytes % kL2SectorBytes == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
-#endif
                 constexpr uint32_t kChunksPerRow = kResetRowBytes / kSentinelChunkBytes;
                 constexpr uint32_t kMaxBurstRows = 65535u / kChunksPerRow;
                 for (uint32_t reset_slot = 0; reset_slot < kWorkspace.combine_geometry.topk; ++ reset_slot) {
