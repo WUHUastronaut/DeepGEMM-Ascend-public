@@ -1,5 +1,7 @@
 # 推理模型替换 MegaMoE 指南
 
+本指南对应 [baimangmang3/DeepGEMM-Ascend-public 的 `develop/main` 分支](https://github.com/baimangmang3/DeepGEMM-Ascend-public/tree/develop/main)。正式构建使用该分支，不再使用历史集成分支 `develop/integrate-pr46-pr36` 或旧的 `develop/deepGemmPod`。
+
 适用于已接入原仓 `deep_gemm` 的推理模型。目标是在同一个 Python worker 中用原仓执行 GEMM、Attention、Gate 等算子，用 `deep_gemm_pod` 执行 baimangmang3 的 Ascend MegaMoE。本分支只在打包时将现有 `deep_gemm/` 源码映射为 `deep_gemm_pod`，并在构建目录中筛选 MegaMHC、MegaMoE 及其依赖。仓库源码和原有接口保持完整。
 
 **EP64 低延迟 decode 的所有 BS 均固定使用 URMA V0 Combine。** 小 BS、非标准行数和大桶都用同一套配置。使用本分支构建的 wheel 时，在模型里用 `import deep_gemm_pod`，然后按[第 4 节](#urma-combine)创建 buffer、建链和调用。
@@ -8,9 +10,15 @@
 
 ## 1. 将 POD 安装到模型 worker 的 Python 环境
 
-在本分支根目录使用现有 `setup.py` 出包。构建容器需已配置与目标 worker 匹配的 CANN、torch、torch_npu，以及 `setuptools`、`wheel`、`tree-sitter`、`tree-sitter-cpp` 和支持 C++20 `<format>` 的编译器。
+从 `develop/main` 检出源码后，在仓库根目录使用 `setup.py` 出包。构建容器需已配置与目标 worker 匹配的 CANN、torch、torch_npu，以及 `setuptools`、`wheel`、`tree-sitter`、`tree-sitter-cpp` 和支持 C++20 `<format>` 的编译器。
 
 ```bash
+set -e
+git clone --branch develop/main --single-branch \
+    https://github.com/baimangmang3/DeepGEMM-Ascend-public.git
+cd DeepGEMM-Ascend-public
+git rev-parse HEAD  # 记录本次 wheel 对应的源码提交
+
 git submodule update --init --recursive -- third-party/deep-jit third-party/magic_enum
 source "${CANN_ENV_FILE:-/usr/local/Ascend/cann/set_env.sh}"
 wheel_dir="$(mktemp -d)"
