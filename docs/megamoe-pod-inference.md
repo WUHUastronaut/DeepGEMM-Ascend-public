@@ -57,7 +57,7 @@ MegaMHC 使用 `deep_gemm_pod.mega_mhc(...)`，MegaMoE 同步替换下表三个�
 | 加载权重后的格式转换，包括 routed experts 和 shared expert | `deep_gemm.transform_weights_for_mega_moe(...)` | `buf.transform_weights(...)`（`buf` 为 POD buffer） |
 | 推理 forward 或初始化时保存的函数指针 | `deep_gemm.fp8_fp4_mega_moe` | `deep_gemm_pod.fp8_fp4_mega_moe` |
 
-替换后按第 4 节配置 buffer 和 decode forward。POD 当前的 Ascend 接口为 `mma_type='fp8xfp4'`、`activation='swiglu'`，通过 buffer 的 `input_dtype` 准备路由权重，通过 forward 的 `x_A4` 选择 routed A8W4 或 A4W4；两种模式的 shared expert 均使用 A8W8。模型中独立的 GPU 或 BF16 MegaMoE 分支继续调用它们原本的后端。[POD 接口实现](../deep_gemm/mega/inference.py)
+替换后按第 4 节配置 buffer 和 decode forward。POD 当前的 Ascend 接口为 `mma_type='fp8xfp4'`、`activation='swiglu'`，通过 buffer 的 `input_dtype` 准备路由权重，通过 forward 的 `y_fp4` 选择 routed A8W4 或 A4W4；两种模式的 shared expert 均使用 A8W8。模型中独立的 GPU 或 BF16 MegaMoE 分支继续调用它们原本的后端。[POD 接口实现](../deep_gemm/mega/inference.py)
 
 **接口差异。** 已验证环境的旧 fork 额外提供 `dispatch_phase_trace` 和 `SymmBuffer(dispatch_urma_write=...)`，本包不支持这些扩展，显式传 `None` 或 `False` 仍会报未知关键字。未使用专用功能时移除对应关键字；依赖旧 Dispatch URMA WRITE 的模型需另行迁移。它与本包支持的 Combine URMA 不同。
 
@@ -73,8 +73,8 @@ MegaMHC 使用 `deep_gemm_pod.mega_mhc(...)`，MegaMoE 同步替换下表三个�
 | --- | --- |
 | `deepinfer/model_executor/parallel_utils/userbuffer.py` 的 `_UserBufferManager.allocate_sym_buffer()` | 在 NPU MegaMoE 分支用 `deep_gemm_pod.SymmBuffer(**spec._asdict(), base=base)` 创建 buffer，并同步调整类型标注。根 buffer 传入与路由模式相符的 `input_dtype`，view 继承根 buffer 的 dtype。 |
 | `deepinfer/model_executor/models/v4_modules/mlp.py` 的 `_convert_mega_moe_weight()` | 在 NPU 量化权重分支用 `buf.transform_weights((src_l1, src_l1.sf), (src_l2, src_l2.sf))`。现有 `post_load_weights()` 会分别转换路由专家和共享专家，两处都应使用这个分支。 |
-| 同一文件中给 `self.mega_moe_func` 赋值的位置 | NPU FP8 激活路径绑定到 `deep_gemm_pod.fp8_fp4_mega_moe`。原有 forward 继续调用 `self.mega_moe_func`，共享专家权重、EPLB 计数、activation clamp 和 decode 的 `low_latency=True` 均可沿用；每次 decode forward 还需显式传入 `combine_urma=True`。 |
-| 同一文件的激活准备和 Gate 调用 | 用 `self.sym_buffer.mhc_outputs(tokens, use_a4=use_mxfp4)` 给 mHC 提供输出位置；将其中的 `y_fp4` 作为 MegaMoE 的 `x_A4`，将 Gate 输出写入同一个 buffer。Gate 算子本身仍可用 `deep_gemm.bf16_mega_gate`。 |
+| 同一文件中给 `self.mega_moe_func` 赋值的位置 | NPU FP8 激活路径绑定到 `deep_gemm_pod.fp8_fp4_mega_moe`。原有 forward 继续调用 `self.mega_moe_func`，共享专家权重、EPLB 计数、activation clamp 和 decode 的 `low_latency=True` 均可沿用。删除旧的 `combine_urma` 关键字。 |
+| 同一文件的激活准备和 Gate 调用 | 用 `self.sym_buffer.mhc_outputs(tokens, use_a4=use_mxfp4)` 给 mHC 提供输出位置；将其中的 `y_fp4` 传入 MegaMoE 的同名参数 `y_fp4`，将 Gate 输出写入同一个 buffer。Gate 算子本身仍可用 `deep_gemm.bf16_mega_gate`。 |
 
 如果一份模型代码同时用于 GPU 和 NPU，把 `import deep_gemm_pod` 放在已有的 `PLATFORM.is_npu` 条件内。如果原模型显式用 `set_num_sms()` 限制 MegaMoE 可用核数，进入和退出对应上下文时也要设置、恢复 POD 自己的值。两套库分别维护运行时状态。[DeepInfer buffer 管理](https://github.com/deepseek-ai/DeepInfer/blob/68f0edb/deepinfer/model_executor/parallel_utils/userbuffer.py) · [DeepInfer 权重准备与 forward](https://github.com/deepseek-ai/DeepInfer/blob/68f0edb/deepinfer/model_executor/models/v4_modules/mlp.py)
 
@@ -84,7 +84,7 @@ MegaMHC 使用 `deep_gemm_pod.mega_mhc(...)`，MegaMoE 同步替换下表三个�
 
 适用场景为 DeepSeek V4.1 Flash、8 机 × 8 rank 的 EP64 低延迟 decode。BS 按每个 rank 实际传入算子的 token 行数计算。所有受支持的行数均走 V0，例如 1、8、16、32、64、128、192、256、512、768 和 1024。填充后也按相同配置运行。低延迟接口要求每个 rank 最多 4096 行、同一 token 的 top-k 专家互异。
 
-**初始化和捕图。** 创建普通布局的根 buffer，将 `union_sync` 和 `union_port_ids` 都设为 `None`。下面的 `rank_hosts` 假设同一主机的 8 个 EP rank 连续编号；其他排列请按 EP rank 顺序填写真实主机 ID。所有 rank 按相同顺序，在捕图前为每个独立根 buffer 建链一次。供各层或捕获桶复用的 view 应通过 `base=base` 继承这个根 buffer 的布局和通道。
+**初始化和捕图。** 各 rank 在捕图前按相同顺序创建根 buffer。EP8/16/32/64 的根 buffer 通过进程组收集各 rank 的主机标识，在支持的拓扑上自动准备通道。单机 EP8 和每台 rank 数相等且为 2 的幂的跨机拓扑支持 LL。各层和捕获桶用 `base=base` 创建 view，共享根 buffer 的通道及 Combine bank。迁移旧调用时删除构造参数 `union_sync`、`union_port_ids` 和手动建链步骤。
 
 ```python
 import torch
@@ -94,10 +94,8 @@ import deep_gemm_pod
 dtype = torch.int8 if use_mxfp4 else torch.float8_e4m3fn
 base = deep_gemm_pod.SymmBuffer(
     group, 384, max_tokens_per_rank, 6, 5120, 2304,
-    num_shared_experts=1, input_dtype=dtype, union_sync=None, union_port_ids=None,
+    num_shared_experts=1, input_dtype=dtype,
 )
-rank_hosts = [rank // 8 for rank in range(group.size())]
-base.prepare_combine_urma(rank_hosts)
 
 # 示例使用根 buffer；模型若使用 view，此处和 forward 均使用该模型的 view。
 buf = base
@@ -105,7 +103,7 @@ routed_w1, routed_w2 = buf.transform_weights(raw_w1, raw_w2)
 shared_w1, shared_w2 = buf.transform_weights(raw_shared_w1, raw_shared_w2)
 ```
 
-**每次前向。** 使用本次 forward 的 buffer 接收 mHC 和 Gate 输出。每个 rank 在 eager 和图捕获时均显式传入以下两个开关。移除模型侧按 BS 选择 buffer 或通信方式的分支，包括 V5 大桶、MTE 回退以及自动选路的 token 阈值。
+**每次前向。** 将 mHC 和 Gate 的结果写入本次使用的 buffer。所有 rank 在 decode 时传 `low_latency=True`，显式 LL 与自动判定为 LL 的调用都使用 URMA V0。显式 LL 如果拓扑不支持或通道未就绪会报错。Prefill 可传 `low_latency=False` 使用 MTE。
 
 ```python
 quant = buf.mhc_outputs(tokens, use_a4=use_mxfp4)
@@ -114,7 +112,7 @@ buf.topk_idx[:tokens].copy_(expert_ids)
 buf.topk_weights[:tokens].copy_(routing_weights)
 deep_gemm_pod.fp8_fp4_mega_moe(
     y, routed_w1, routed_w2, buf, shared_w1, shared_w2,
-    x_A4=quant["y_fp4"], low_latency=True, combine_urma=True,
+    y_fp4=quant["y_fp4"], low_latency=True,
 )
 ```
 
@@ -122,4 +120,4 @@ deep_gemm_pod.fp8_fp4_mega_moe(
 
 主模型和草稿模型顺序复用同一个根 buffer 时，根 buffer 必须容纳所有 view 的工作区及 Combine bank。各 view 沿用根 buffer 的 bank 布局，可使用不同的 top-k 和专家数。所有 EP rank 按相同顺序执行主模型和草稿模型调用。
 
-这里固定的是低延迟 decode 的 Combine 通信方式。Prefill 的非低延迟调用沿用其原有配置。[本分支 Python 接口](../deep_gemm/mega/inference.py)
+旧调用中的 `x_A4=` 改为 `y_fp4=`。buffer 上的 `x_A4` 与 `x_A4_sf` 仍是打包激活和 scale 的存储视图。[本分支 Python 接口](../deep_gemm/mega/inference.py)

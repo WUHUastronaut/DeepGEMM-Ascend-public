@@ -160,7 +160,7 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 
 ### MegaMoE
 
-已接入原仓 DeepGEMM 的推理模型，可以从 `develop/deepGemmPod` 安装 `deep_gemm_pod`，单独替换 MegaMoE。安装步骤、模型调用点和 EP64 decode 的 URMA V0/V5 开启条件见[推理模型替换 MegaMoE 指南](docs/megamoe-pod-inference.md)。
+推理模型可以从本分支安装 `deep_gemm_pod`，并保留已有的 `deep_gemm`。路由专家的 A8W4/A4W4 选择、mHC 输出和 LL Combine 配置见[推理模型替换 MegaMoE 指南](docs/megamoe-pod-inference.md)。
 
 Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
 
@@ -208,19 +208,7 @@ deep_gemm_pod.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
-EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择 Combine。
-
-| 每卡 BS | Combine |
-| --- | --- |
-| 32、64、128 | Base MTE |
-| 256 | V0 URMA |
-| 512、1024 | V5 Lag |
-
-其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。
-EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关闭，受限 SSH 从 Git 快照读取默认值。
-V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
-Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
-
+EP64 低延迟模式对全部 BS 使用 URMA V0。非低延迟模式使用 MTE。启动器默认开启时钟对齐，可用 `--clock-align 0` 关闭。
 
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
@@ -246,7 +234,7 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。
-当前采集使用 timer v8，支持离线解码 v4 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
+当前采集使用 timer v9，支持离线解码 v4 和 v8 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
