@@ -194,7 +194,7 @@ deep_gemm_pod.mega_mhc(**mhc_args, **quant)
 buf.topk_idx[:tokens].copy_(expert_ids)
 buf.topk_weights[:tokens].copy_(routing_weights)
 deep_gemm_pod.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
-                               x_A4=quant["y_fp4"])
+                               y_fp4=quant["y_fp4"])
 ```
 
 `y_fp4=None` 时，路由专家走 A8W4。传入 FP4 输出时，mHC 一次生成两份激活，路由专家走 A4W4。FP8 为 `[T,H]`，打包 FP4 为 `[T,H/2]`，各自使用独立的行主序 `int16 [T,H/64]` scale。两份输出直接写入注册缓冲区。
