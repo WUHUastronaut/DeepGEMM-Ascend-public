@@ -136,7 +136,7 @@ class CustomBuildPy(build_py):
             shutil.copy2(Path(current_dir) / 'stubs/_C.pyi', Path(self.build_lib) / PACKAGE_NAME / '_C.pyi')
             return
 
-        staged = stage_native_sources(current_dir, self.get_finalized_command('build').build_base)
+        staged = stage_native_sources(current_dir, self.get_finalized_command('build').build_base, PACKAGE_NAME)
         with tempfile.TemporaryDirectory(prefix='pod-api-') as temporary:
             for name in API_HEADERS:
                 shutil.copy2(staged / 'apis' / name, Path(temporary) / name)
@@ -158,7 +158,7 @@ class CustomBuildPy(build_py):
 class CustomBuildExt(BuildExtension):
     def run(self):
         if BUILD_WHEEL and self.extensions:
-            staged = stage_native_sources(current_dir, self.get_finalized_command('build').build_base)
+            staged = stage_native_sources(current_dir, self.get_finalized_command('build').build_base, PACKAGE_NAME)
             for extension in self.extensions:
                 extension.sources = [str(staged / 'python_api.cpp')]
         super().run()
