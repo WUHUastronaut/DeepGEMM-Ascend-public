@@ -197,9 +197,9 @@ static void fp8_fp4_mega_moe(
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
     bool combine_urma, uint32_t pod_union_sync,
-    const std::function<void()>& before_launch, const std::optional<torch::Tensor>& x_A4
+    const std::function<void()>& before_launch, const std::optional<torch::Tensor>& y_fp4
 ) {
-    const bool native_a4 = x_A4.has_value();
+    const bool native_a4 = y_fp4.has_value();
     // Config checks
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
@@ -232,13 +232,13 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT((y.scalar_type() == torch::kBFloat16 or y.scalar_type() == torch::kFloat32) and y.is_contiguous());
     DJ_HOST_ASSERT(y.device().type() == c10::DeviceType::PrivateUse1);
 
-    if (x_A4) {
-        DJ_HOST_ASSERT(x_A4->device() == y.device() and x_A4->scalar_type() == torch::kInt8 and
-                       x_A4->dim() == 2 and x_A4->size(1) == hidden / 2 and x_A4->size(0) >= num_tokens and
-                       x_A4->is_contiguous());
+    if (y_fp4) {
+        DJ_HOST_ASSERT(y_fp4->device() == y.device() and y_fp4->scalar_type() == torch::kInt8 and
+                       y_fp4->dim() == 2 and y_fp4->size(1) == hidden / 2 and y_fp4->size(0) >= num_tokens and
+                       y_fp4->is_contiguous());
         auto packed = slice_buffer(sym_buffer, workspace.x_A4.offset, {num_tokens, hidden / 2}, torch::kInt8);
-        if (packed.data_ptr() != x_A4->data_ptr())
-            packed.copy_(x_A4->narrow(0, 0, num_tokens));
+        if (packed.data_ptr() != y_fp4->data_ptr())
+            packed.copy_(y_fp4->narrow(0, 0, num_tokens));
     }
 
     if (timer.has_value()) {
@@ -350,7 +350,7 @@ static void register_apis(py::module_& m) {
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("timer") = py::none(), py::arg("combine_urma") = false, py::arg("pod_union_sync") = 0,
-          py::arg("before_launch") = nullptr, py::arg("x_A4") = std::nullopt);
+          py::arg("before_launch") = nullptr, py::arg("y_fp4") = std::nullopt);
 }
 
 } // namespace deep_gemm::mega_moe

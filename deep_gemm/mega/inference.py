@@ -128,7 +128,7 @@ class SymmBuffer:
         return self._expert_recv_count
 
     def mhc_outputs(self, num_tokens: int, *, use_a4: bool = False):
-        """Row-major mHC outputs backed by this buffer. Forward y_fp4 as MegaMoE x_A4."""
+        """Row-major mHC outputs backed by this buffer. Forward y_fp4 as MegaMoE y_fp4."""
         if not 0 <= num_tokens <= self.num_max_tokens_per_rank:
             raise ValueError("num_tokens exceeds the symmetric buffer capacity")
         return dict(y_fp8=self.x[:num_tokens], y_fp8_routed_sf=self.x_sf[:num_tokens],
@@ -248,11 +248,11 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      timer: torch.Tensor | None = None,
                      combine_urma: bool = False,
                      before_launch=None,
-                     x_A4: torch.Tensor | None = None) -> None:
+                     y_fp4: torch.Tensor | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     x and x_sf in sym_buffer contain MXFP8 activations and their scales.
-    Passing packed int8 x_A4 selects routed A4W4. Populate sym_buffer.x_A4_sf
+    Passing packed int8 y_fp4 selects routed A4W4. Populate sym_buffer.x_A4_sf
     with its independent packed scales. Using sym_buffer.x_A4 avoids a copy.
     Shared experts always consume x and x_sf. Prepare routed weights for the
     selected mode and use the same mode on every rank.
@@ -281,5 +281,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch, x_A4
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch, y_fp4
     )
