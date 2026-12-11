@@ -1778,7 +1778,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(BLOCK_M % kNumAICores == 0);
     constexpr uint32_t kMaxOwnedRowsPerBlock = BLOCK_M / kNumAICores;
 #if DEEP_GEMM_COMBINE_URMA
-    constexpr uint32_t kCombineMetaCacheBlocks = 0;
+    constexpr uint32_t kUrmaPushStages = 3;
+    using JettyState = urma::State<kConfig.num_ranks>;
+    constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(kUrmaPushStages), uint32_t{32});
+    constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
+    constexpr uint32_t wqe_end_addr = wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes;
+    static_assert(wqe_end_addr <= UBSizeBytes, "URMA WQE UB overflow");
+    constexpr uint32_t kUrmaMetaCacheBytes = comm::kCombineMetaCacheMaxBlocks * kMaxOwnedRowsPerBlock * sizeof(uint32_t);
+    // V0 Dispatch and Combine visit the same owned rows. Keep their routing metadata in UB.
+    constexpr uint32_t kCombineMetaCacheBlocks =
+        kConfig.pod_union_sync == layout::PodUnionSync::kOff and wqe_end_addr + kUrmaMetaCacheBytes <= kPushUBEnd
+        ? comm::kCombineMetaCacheMaxBlocks : 0;
 #else
     constexpr uint32_t kCombineMetaCacheBlocks = kLowLatency ? comm::combine_mte_meta_cache_blocks(
         kPushUBEnd - ub_push_token.addr, ub_push_token.size_per_stage(), kNumPushStagesWithEarlyReduce, kMaxOwnedRowsPerBlock) : 0;
@@ -1792,7 +1802,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         kPushUBEnd - kCombineMetaCacheBytes);
     constexpr uint32_t num_push_stages =
 #if DEEP_GEMM_COMBINE_URMA
-        3;
+        kUrmaPushStages;
 #else
         kLowLatency
             ? comm::combine_mte_push_stages(kPushUBEnd - ub_push_token.addr, ub_push_token.size_per_stage(),
@@ -1827,11 +1837,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 #if DEEP_GEMM_COMBINE_URMA
     static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
-    using JettyState = urma::State<kConfig.num_ranks>;
-    constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
-    constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
-    static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
