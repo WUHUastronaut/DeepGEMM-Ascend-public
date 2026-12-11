@@ -22,6 +22,8 @@ DG_USE_LOCAL_VERSION=0 python setup.py bdist_wheel --dist-dir "$wheel_dir" &&
 
 此 wheel 保持 `deep_gemm_pod` 包名，只提供 MegaMHC、MegaMoE，以及所需的 buffer、权重转换、运行时配置、通信和计时辅助功能。包内保留这两个算子的 JIT 头文件及其传递依赖；不再复制整个 `csrc/`、其他算子的头文件、`testing/`、TileLang 实现和无关 Python 模块，也不再依赖 TileLang。仓库中的其他算子源码仍保留。
 
+POD 的设备 kernel 使用 `deep_gemm_pod` 命名空间。profiling 导出的 C++ 符号名包含 `deep_gemm_pod`，解码后分别为 `deep_gemm_pod::mega_mhc::mega_mhc_kernel<...>` 和 `deep_gemm_pod::mega_moe::mega_moe_impl<...>`。
+
 两个算子仍按实际调用进行 JIT 编译，运行环境需要匹配的 CANN 编译工具链。这次只精简 wheel 的源码范围，无需预先指定模型参数、缓存目录或输入 wheel。其他算子（例如 `bf16_gemm_nt`、`bf16_mega_gate` 和 attention）不由此包提供，模型中相关调用继续使用原 `deep_gemm` 包。
 
 从源码目录外验证安装结果：
