@@ -231,6 +231,14 @@ struct RetiredState {
     uint64_t epoch, num_experts, metadata_end, prev_tokens;
 };
 
+struct CombineGeometry {
+    uint32_t topk, tokens, hidden;
+
+    constexpr __aicore__ uint64_t bank_elems() const {
+        return static_cast<uint64_t>(topk) * tokens * hidden;
+    }
+};
+
 // GM workspace layout; all offsets are relative to the allocation base
 struct Workspace {
 private:
@@ -268,6 +276,12 @@ public:
     Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
     Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
+    // Payload doubles as a readiness flag. Keep both banks outside the
+    // shape-dependent scratch that target and draft views may overwrite.
+    CombineGeometry combine_geometry;
+    const uint64_t combine_bank_elems = combine_geometry.bank_elems();
+    Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
+
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
@@ -320,9 +334,6 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // Two alternating BF16 banks per route (epoch & 1 active, inactive bank reset in idle AIV1 polls); shared output stays separate
-    const uint64_t combine_bank_elems = static_cast<uint64_t>(config.num_topk) * config.num_max_tokens_per_rank * config.hidden;
-    Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
     Buffer<bf16_t> shared_output{
         next_offset, config.num_shared_experts > 0 ? static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.hidden : 0,
         kNumBufferAlignmentBytes};
@@ -336,8 +347,9 @@ public:
 
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 
-    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0):
-        config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()) {}
+    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0, CombineGeometry reserve = {}):
+        config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
+        combine_geometry(reserve.topk ? reserve : CombineGeometry{config.num_topk, config.num_max_tokens_per_rank, config.hidden}) {}
 };
 
 } // namespace deep_gemm::mega_moe::layout

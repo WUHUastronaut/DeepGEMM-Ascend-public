@@ -91,16 +91,23 @@ struct SymmBuffer {
     layout::Workspace get_workspace(layout::Config config) {
         DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
                        "POD Union 4x4 mode must match the registered buffer layout");
-        const layout::Workspace workspace{config, num_max_progress_blocks};
+        const layout::Workspace workspace{config, num_max_progress_blocks, combine_geometry};
+        const layout::CombineGeometry requested{config.num_topk, config.num_max_tokens_per_rank, config.hidden};
+        DJ_HOST_ASSERT(requested.bank_elems() <= workspace.combine_bank_elems,
+                       "The view requires a larger persistent combine bank than its base reserves");
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
+        combine_geometry = workspace.combine_geometry;
         num_max_progress_blocks = workspace.num_max_progress_blocks;
         pod_union_sync = config.pod_union_sync;
         return workspace;
     }
 
+    bool has_layout() const { return num_max_progress_blocks != 0; }
+
 private:
+    layout::CombineGeometry combine_geometry{};
     uint32_t num_max_progress_blocks = 0;
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
 };
@@ -120,6 +127,7 @@ static auto get_symm_buffer_size_for_mega_moe(
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
+        const bool initialize_banks = !handle.has_layout();
         const auto workspace = handle.get_workspace(config);
         const auto& buffer = handle.buffer;
         DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
@@ -145,10 +153,11 @@ static auto get_symm_buffer_size_for_mega_moe(
             {num_ring_tokens * (intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16);
         auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
-        // Initialize both routed combine banks to 0xFF (BF16 0xFFFF sentinel) before peer writes begin
-        slice_buffer(buffer, workspace.combine_input.offset,
-            {static_cast<int64_t>(2 * workspace.combine_bank_elems * sizeof(uint16_t))},
-            torch::kInt8).fill_(-1);
+        if (initialize_banks) {
+            slice_buffer(buffer, workspace.combine_input.offset,
+                {static_cast<int64_t>(2 * workspace.combine_bank_elems * sizeof(uint16_t))},
+                torch::kInt8).fill_(-1);
+        }
         return std::make_tuple(x, x_sf, topk_idx, topk_weights,
                                x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
                                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count);
