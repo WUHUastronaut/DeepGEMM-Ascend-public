@@ -740,7 +740,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             bool speculative = false;
             uint32_t streak = 0;
         } pending{};
-        pending.speculative = true;
+        pending.speculative = comm::combine_sentinel_start_speculative(reduce.num_remaining_tokens, kPreloadStages);
         if constexpr (kPreloadStages > 0) {
             if (reduce.num_remaining_tokens > 0) {
                 const uint32_t batch = min(reduce.num_remaining_tokens, kCombinePendingWindow);
@@ -756,6 +756,12 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 pending.meta_waiting = true;
             }
         }
+        // Release initial reduce input slots before queuing AIV0's inactive-bank reset stores:
+        // ub_sentinel_block [kSentinelStatusBytes, kSentinelHeaderBytes) is disjoint from ub_reduce_inputs,
+        // so prior pre-combine MTE3 stores are still fenced while first-token loads overlap bank reset.
+        static_assert(kSentinelHeaderBytes <= kReduceBaseAddr, "Sentinel header overlaps reduce UB");
+        if constexpr (not kRMSNorm)
+            notify<PIPE_MTE3, PIPE_MTE2, kPreloadStages ? kPreloadStages : kNumReduceStages>(kReduceEmpty);
 
         // The inactive bank belongs to the previous call. A smaller draft
         // must also rearm slots written by its target predecessor.
@@ -799,10 +805,10 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 }
             }
         }
-        if constexpr (not kRMSNorm)
-            notify<PIPE_MTE3, PIPE_MTE2, kPreloadStages ? kPreloadStages : kNumReduceStages>(kReduceEmpty);
 
         const uint32_t num_shared_ready_cores = min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumAICores);
+        const uint32_t max_idle_backoff = comm::combine_sentinel_max_idle_backoff(reduce.num_remaining_tokens, kPreloadStages);
+        const uint32_t shared_max_backoff = min(max_idle_backoff, 128u);
         uint32_t idle_backoff = 32u;
         // 这段包含轮询、预取和归约发射，不是纯等待。
         timer.start(AIV_FINAL_REDUCE_POLL);
@@ -812,7 +818,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 if (epilogue_done)
                     return true;
                 comm::backoff(idle_backoff);
-                idle_backoff = min(idle_backoff * 2u, 256u);
+                idle_backoff = min(idle_backoff * 2u, max_idle_backoff);
                 return false;
             }
             if constexpr (kConfig.num_shared_experts > 0) {
@@ -820,7 +826,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                     reduce.shared_output_ready = comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, 0, num_shared_ready_cores);
                     if (not reduce.shared_output_ready) {
                         comm::backoff(idle_backoff);
-                        idle_backoff = min(idle_backoff * 2u, 128u);
+                        idle_backoff = min(idle_backoff * 2u, shared_max_backoff);
                         return false;
                     }
                     idle_backoff = 32u;
@@ -834,7 +840,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 return true;
             if (reduce.num_remaining_tokens == prev_rem) {
                 comm::backoff(idle_backoff);
-                idle_backoff = min(idle_backoff * 2u, 256u);
+                idle_backoff = min(idle_backoff * 2u, max_idle_backoff);
             } else {
                 idle_backoff = 32u;
             }
