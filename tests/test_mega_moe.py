@@ -385,7 +385,10 @@ def compare_final_reduce(case, case_dir, rank, case_idx):
     for policy, flag in policies:
         os.environ['DG_FINAL_REDUCE_WAIT_ALL'] = flag
         sample = case_dir / policy / f'rank{rank:04d}_msprof.csv'
-        if case.clock_align is None:
+        # Exclude the benchmark's scheduled release delay from synchronized API timing.
+        clock_align = case.clock_align
+        case.clock_align = None
+        try:
             call_us = []
             for iteration in range(40):
                 dist.barrier(group=group)
@@ -403,6 +406,8 @@ def compare_final_reduce(case, case_dir, rank, case_idx):
             rank_max = torch.tensor(call_us, dtype=torch.float32, device=case.y.device)
             dist.all_reduce(rank_max, op=dist.ReduceOp.MAX, group=group)
             call_p50[policy] = median(rank_max.cpu().tolist())
+        finally:
+            case.clock_align = clock_align
         bench_msprof(partial(case.run_fused, low_latency=True), kernel_names='mega_moe_impl',
                      backend='fast', num_warmups=10, num_tests=30,
                      barrier_comm_profiling=True, sample_csv=sample)
