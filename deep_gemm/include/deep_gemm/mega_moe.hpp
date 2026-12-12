@@ -759,7 +759,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         // Release initial reduce input slots before queuing AIV0's inactive-bank reset stores:
         // ub_sentinel_block [kSentinelStatusBytes, kSentinelHeaderBytes) is disjoint from ub_reduce_inputs,
         // so prior pre-combine MTE3 stores are still fenced while first-token loads overlap bank reset.
-        static_assert(kSentinelHeaderBytes <= kReduceBaseAddr, "Sentinel header overlaps reduce UB");
+        static_assert(not kSentinel or kSentinelHeaderBytes <= kReduceBaseAddr, "Sentinel header overlaps reduce UB");
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, kPreloadStages ? kPreloadStages : kNumReduceStages>(kReduceEmpty);
 
@@ -1648,6 +1648,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
     static_assert(num_push_stages >= kNumPushStagesWithEarlyReduce, "AIV1 push stage overflow");
     static_assert(ub_push_token.offset(num_push_stages) <= kPushUBEnd - kCombineMetaCacheBytes, "AIV1 push/meta UB overlap");
+#if DEEP_GEMM_COMBINE_URMA
+    static_assert(wqe_end_addr <= kPushUBEnd - kCombineMetaCacheBytes, "URMA WQE/meta UB overlap");
+#endif
 
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
