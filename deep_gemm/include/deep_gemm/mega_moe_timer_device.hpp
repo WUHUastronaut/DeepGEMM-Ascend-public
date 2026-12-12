@@ -77,6 +77,9 @@ class PipelineTimer {
     uint32_t counts_[DYNAMIC_TYPE_COUNT_ENUM]{};
 #if DG_ARRIVAL_PROBE
     uint64_t diagnostic_seen_[4]{};
+    int64_t fix_credit_cycle_[2]{};
+    uint32_t fix_credit_sequence_[2]{};
+    bool shared_credit_recorded_ = false;
 #endif
 
     __aicore__ void write(uint32_t slot, bool end) {
@@ -121,6 +124,27 @@ public:
             const auto slot = diagnostic::block_base + block * diagnostic::block_stride + field;
             if (first) diagnostic_once(slot); else diagnostic_mark(slot);
         }
+    }
+    // Record the exact generation of a reusable FIX credit without adding a fence.
+    // Block-7 tag words are unused in the bounded BS32/64/128 diagnostic.
+    __aicore__ void fix_credit_return(uint32_t stage, uint32_t sequence) {
+#if DG_ARRIVAL_PROBE
+        if (data_ == nullptr || lane_ >= N_CORE_COUNT || stage >= 2) return;
+        fix_credit_cycle_[stage] = asc_get_system_cycle();
+        fix_credit_sequence_[stage] = sequence;
+#endif
+    }
+    __aicore__ void shared_credit_snapshot(uint32_t stage, uint32_t sequence) {
+#if DG_ARRIVAL_PROBE
+        if (data_ == nullptr || lane_ >= N_CORE_COUNT || stage >= 2 || shared_credit_recorded_) return;
+        shared_credit_recorded_ = true;
+        arrival_store(170, fix_credit_cycle_[stage]);
+        arrival_store(171, fix_credit_sequence_[stage]); // 0 means initial credit; otherwise task sequence + 1.
+        arrival_store(172, sequence + 1);
+        arrival_store(173, stage + 1);
+        arrival_mark(174);
+        arrival_store(175, 1); // credit diagnostic schema
+#endif
     }
     __aicore__ void start(FixedTiming type) {
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
@@ -197,6 +221,8 @@ public:
     __aicore__ void diagnostic_mark(uint32_t) {}
     __aicore__ void diagnostic_once(uint32_t) {}
     __aicore__ void diagnostic_block(uint32_t, uint32_t, bool = false) {}
+    __aicore__ void fix_credit_return(uint32_t, uint32_t) {}
+    __aicore__ void shared_credit_snapshot(uint32_t, uint32_t) {}
     __aicore__ void start(FixedTiming) {}
     __aicore__ void end(FixedTiming) {}
     __aicore__ uint32_t begin(DynamicTimingType) { return 0; }

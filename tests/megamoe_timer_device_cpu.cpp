@@ -59,11 +59,25 @@ int main() {
     const auto completed = data[diagnostic_base + diagnostic::block_base + 6 * diagnostic::block_stride + 1];
     sender.diagnostic_block(6, 1);
     assert(data[diagnostic_base + diagnostic::block_base + 6 * diagnostic::block_stride + 1] > completed);
+    sender.fix_credit_return(0, 3);
+    const auto credit_cycle = cycle;
+    sender.shared_credit_snapshot(0, 4);
+    assert(data[diagnostic_base + 170] == credit_cycle);
+    assert(data[diagnostic_base + 171] == 3 && data[diagnostic_base + 172] == 5);
+    assert(data[diagnostic_base + 173] == 1 && data[diagnostic_base + 175] == 1);
+    sender.fix_credit_return(0, 5);
+    sender.shared_credit_snapshot(0, 6);
+    assert(data[diagnostic_base + 170] == credit_cycle && data[diagnostic_base + 172] == 5);
     const auto before_invalid = cycle;
     sender.diagnostic_once(MAX_TAGGED_ITER);
     sender.diagnostic_block(8, 0);
     null_timer.diagnostic_once(diagnostic::reduce_enter);
     disabled.diagnostic_once(diagnostic::reduce_enter);
+    disabled.fix_credit_return(0, 0);
+    disabled.shared_credit_snapshot(0, 0);
+    null_timer.fix_credit_return(0, 0);
+    null_timer.shared_credit_snapshot(0, 0);
+    sender.fix_credit_return(2, 0);
     assert(cycle == before_invalid);
 #endif
     sender.flush();

@@ -55,3 +55,20 @@ P50/P95, and use the BS128 normal timeline to compare weight exit, reduce entry,
 shared FIX completion, shared gate, metadata wait and token confirmation. Verify
 that AIV0 has no send records and that sampled MEM rows are sent only by AIV1.
 This is an experiment, not a validated replacement for the default backend.
+
+## Shared FIX credit attribution
+
+The additional credit records pair AIC and AIV1 by rank, core, task sequence and
+FIX stage. AIV1 retains the timestamp and task sequence of the latest
+`kLinear2Empty` return in each stage and snapshots the matching generation before
+its first shared FIX wait. `returned_by_task=-1` identifies an initial credit.
+AIC records submission of the corresponding credit wait, first/last result store
+and full event. The decoder exports these as `fix_credits` and `aic_fix`.
+
+No additional pipeline fence is inserted. Credit return is a scalar issue
+observation, not a timestamp of FIX consuming the credit. A return much earlier
+than AIC wait submission argues against late credit issuance; it does not prove
+which downstream memory or compute resource was busy. Preserve the native FIX
+completion observations when interpreting these records. This diagnostic is
+limited to the existing BS32/64/128 probe shapes with at most one shared task per
+participating core.

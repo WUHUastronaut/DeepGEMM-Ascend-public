@@ -1707,6 +1707,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                         const uint32_t fix_step_m = is_linear1 ? STORE_BLOCK_M : valid_m;
                         for (uint32_t m_idx_in_block = 0; m_idx_in_block < valid_m; m_idx_in_block += fix_step_m) {
                             const uint32_t fix_stage_idx = is_linear1 ? m_idx_in_block / STORE_BLOCK_M : num_issued_gemms % kNumEpilogueStages;
+#if DG_ARRIVAL_PROBE
+                            if (is_shared && !is_linear1 && n_idx == 0) {
+                                timer.arrival_mark(8); // FIX credit-wait submission, not consumption.
+                                timer.arrival_store(13, num_issued_gemms + 1);
+                                timer.arrival_store(14, fix_stage_idx + 1);
+                                timer.arrival_store(15, 1);
+                            }
+#endif
 #if DEEP_GEMM_NATIVE_A4
                             if (n_idx == 0) {
                                 if (is_linear1 && fix_stage_idx) wait_intra_block<PIPE_FIX, 1>(IntraBlockEvent<1>{0}, 1);
@@ -1731,6 +1739,12 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                                     static_cast<uint64_t>(pool_block_idx) * BLOCK_M :
                                     kConfig.get_ring_m_idx(pool_block_idx);
                                 copy_l0c_to_gm(output_base + output_m_idx * kConfig.hidden + n_block_idx * BLOCK_N + n_idx, l0c_mad, valid_m, MAD_N, kConfig.hidden, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+#if DG_ARRIVAL_PROBE
+                                if (is_shared) {
+                                    if (n_idx == 0) timer.arrival_mark(9);
+                                    timer.arrival_mark(10); // Last store submission, not write completion.
+                                }
+#endif
                             }
 #if DEEP_GEMM_NATIVE_A4
                             if (n_idx + MAD_N == BLOCK_N) {
@@ -1741,6 +1755,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 #else
                             if (n_idx + MAD_N == BLOCK_N)
                                 notify_intra_block<PIPE_FIX, 1>(is_linear1 ? kLinear1Full : kLinear2Full, fix_stage_idx);
+#endif
+#if DG_ARRIVAL_PROBE
+                            if (is_shared && !is_linear1 && n_idx + MAD_N == BLOCK_N)
+                                timer.arrival_mark(11); // Full-event submission on FIX.
 #endif
                         }
                     }
@@ -1967,6 +1985,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
 #endif
     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
+    static_assert(kNumEpilogueStages == 2);
+    for (uint32_t stage = 0; stage < kNumEpilogueStages; ++stage)
+        timer.fix_credit_return(stage, 0);
     notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
     notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 
@@ -2400,11 +2421,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not is_linear1) {
             timer.diagnostic_once(is_shared ? diagnostic::shared_fix_wait_enter : diagnostic::routed_fix_wait_enter);
             timer.diagnostic_block(is_shared ? 6u : pool_block_idx, 0, true);
+            if (is_shared)
+                timer.shared_credit_snapshot(epi.num_completed_gemms % kNumEpilogueStages, epi.num_completed_gemms);
             // Wait for Linear2 stores and return FIX credit
             TimerScope<kTimer> trace(timer, is_shared ? AIV_SHARED_GMM2_WAIT : AIV_COMBINE_WAIT);
             wait_intra_block<PIPE_S, 1>(kLinear2Full, epi.num_completed_gemms % kNumEpilogueStages);
             timer.diagnostic_block(is_shared ? 6u : pool_block_idx, 1);
             notify_intra_block<PIPE_S, 1>(kLinear2Empty, epi.num_completed_gemms % kNumEpilogueStages);
+            timer.fix_credit_return(epi.num_completed_gemms % kNumEpilogueStages, epi.num_completed_gemms + 1);
             timer.diagnostic_block(is_shared ? 6u : pool_block_idx, 2);
         } else {
             // Reuse Linear2 inputs after all output N-blocks finish

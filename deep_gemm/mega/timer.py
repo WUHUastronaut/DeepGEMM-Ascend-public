@@ -303,13 +303,26 @@ def decode_token_timeline(raw, events, rank, alignment):
         value = int(raw[N_TIMING_COUNT_END + lane * TAGS_PER_CORE + family * MAX_TAGGED_ITER + field])
         return (value + alignment['offset_cycles'] - origin) / CYCLES_PER_US if value else None
 
+    def raw_field(lane, field):
+        family = 0 if lane % 3 == 0 else 2
+        return int(raw[N_TIMING_COUNT_END + lane * TAGS_PER_CORE + family * MAX_TAGGED_ITER + field])
+
     tokens, sends, probes, lanes = {}, {}, {}, {}
+    aic_fix, fix_credits = {}, {}
     for lane in range(N_CORE_COUNT):
         core, sub = divmod(lane, 3)
         if sub == 0:
+            if raw_field(lane, 15) == 1:
+                aic_fix[str(core)] = dict(credit_wait_issue=read(lane, 8), first_store_issue=read(lane, 9),
+                                         last_store_issue=read(lane, 10), full_event_issue=read(lane, 11),
+                                         task_sequence=raw_field(lane, 13)-1, stage=raw_field(lane, 14)-1)
             if rank == 0 and core < 12:
                 probes[core] = [read(lane, field) for field in range(4)]
             continue
+        if sub == 2 and raw_field(lane, 175) == 1:
+            fix_credits[str(core)] = dict(return_issue=read(lane, 170),
+                returned_by_task=raw_field(lane, 171)-1, task_sequence=raw_field(lane, 172)-1,
+                stage=raw_field(lane, 173)-1, snapshot=read(lane, 174))
         schema_slot = N_TIMING_COUNT_END + lane * TAGS_PER_CORE + 2 * MAX_TAGGED_ITER
         schema = int(raw[schema_slot + 79])
         if schema == 2:
@@ -343,7 +356,7 @@ def decode_token_timeline(raw, events, rank, alignment):
         raise ValueError(f'missing backend evidence for rank {rank}')
     return dict(rank=rank, backend=backend, origin=origin, error_us=alignment['error_bound_cycles']/CYCLES_PER_US,
                 first=first, first_marks=tokens[first], sampled={k: tokens[k] for k in (0, 127)},
-                probes=probes, sends=sends, tokens=tokens, lanes=lanes,
+                probes=probes, sends=sends, tokens=tokens, lanes=lanes, aic_fix=aic_fix, fix_credits=fix_credits,
                 semantics=dict(confirmed='V->S completion observed and sentinel-free sum in UB; output GM store follows',
                                issue='scalar submission, including pipeline wait submission; not DMA completion',
                                probe='sequential scalar observations; late probe yields upper bounds, not arrival time',

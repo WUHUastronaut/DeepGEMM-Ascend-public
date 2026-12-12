@@ -67,11 +67,23 @@ class TimerTests(unittest.TestCase):
                 raw.data[base + 224 + group * 16 + 6] = 1450 + group
             raw.data[base + 108] = 1000
             raw.data[base + 110] = 1080
+        aic_base = timer.N_TIMING_COUNT_END
+        for field, value in {8: 1200, 9: 1210, 10: 1220, 11: 1230, 13: 7, 14: 1, 15: 1}.items():
+            raw.data[aic_base + field] = value
+        aiv_base = timer.N_TIMING_COUNT_END + 2 * timer.TAGS_PER_CORE + 2 * timer.MAX_TAGGED_ITER
+        for field, value in {170: 1150, 171: 5, 172: 7, 173: 1, 174: 1300, 175: 1}.items():
+            raw.data[aiv_base + field] = value
         raw.event(2, 'AIV_COMBINE_URMA_SEND', 1100, 1250)
         events = timer._decode(raw, 0)[1]
         result = timer.decode_token_timeline(raw, events, 0, dict(
             reference_cycle=1000, offset_cycles=0, error_bound_cycles=20))
         self.assertEqual(set(result['tokens']), set(range(128)))
+        self.assertEqual(result['aic_fix']['0']['task_sequence'], 6)
+        self.assertEqual(result['fix_credits']['0']['task_sequence'], 6)
+        self.assertEqual(result['fix_credits']['0']['returned_by_task'], 4)
+        self.assertEqual(result['fix_credits']['0']['stage'], result['aic_fix']['0']['stage'])
+        self.assertAlmostEqual(result['fix_credits']['0']['return_issue'], .15)
+        self.assertAlmostEqual(result['aic_fix']['0']['credit_wait_issue'], .2)
         self.assertEqual(len(result['lanes']), 64)
         lane = result['lanes']['AIV0:0']
         self.assertEqual(set(lane['tokens']), {'0', '64'})
