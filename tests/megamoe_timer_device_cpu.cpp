@@ -49,6 +49,23 @@ int main() {
     sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 2);
     sender.observe_tag(AIV_COMBINE_MTE_PREFIX, 1, 16);
     assert(data[OBS_TAG_BASE + 2 * MAX_DYNAMIC_ITER + 1] == 34);
+#if DG_ARRIVAL_PROBE
+    const auto diagnostic_base = N_TIMING_COUNT_END + 2 * TAGS_PER_CORE + 2 * MAX_TAGGED_ITER;
+    sender.diagnostic_once(diagnostic::reduce_enter);
+    const auto first = data[diagnostic_base + diagnostic::reduce_enter];
+    sender.diagnostic_once(diagnostic::reduce_enter);
+    assert(first > 0 && data[diagnostic_base + diagnostic::reduce_enter] == first);
+    sender.diagnostic_block(6, 1);
+    const auto completed = data[diagnostic_base + diagnostic::block_base + 6 * diagnostic::block_stride + 1];
+    sender.diagnostic_block(6, 1);
+    assert(data[diagnostic_base + diagnostic::block_base + 6 * diagnostic::block_stride + 1] > completed);
+    const auto before_invalid = cycle;
+    sender.diagnostic_once(MAX_TAGGED_ITER);
+    sender.diagnostic_block(8, 0);
+    null_timer.diagnostic_once(diagnostic::reduce_enter);
+    disabled.diagnostic_once(diagnostic::reduce_enter);
+    assert(cycle == before_invalid);
+#endif
     sender.flush();
     const auto counts = N_TIMING_COUNTER + 2 * DYNAMIC_ITER_PER_CORE;
     assert(data[counts + AIV_DISPATCH_BLOCK] == 1 && data[counts + AIV_COMBINE_BLOCK] == 2);

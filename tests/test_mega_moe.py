@@ -460,6 +460,15 @@ def test(local_rank, args):
                     if timer is not None:
                         # copy 等待当前 stream 完成后解码原生 timer。
                         count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)
+                        if os.environ.get('DG_BENCH_TOKEN_TIMELINE') == '1' and num_tokens == 128:
+                            import hashlib
+                            import json
+                            def digest_tensor(tensor):
+                                return hashlib.sha256(tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+                            fingerprint = dict(rank=rank, routes=digest_tensor(case.topk_idx),
+                                               route_weights=digest_tensor(case.topk_weights),
+                                               input=digest_tensor(case.x[0]), input_sf=digest_tensor(case.x[1]))
+                            (trace_dir / f'rank{rank:04d}_inputs.json').write_text(json.dumps(fingerprint))
                         print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     if args.measure_timer:
                         measured_clocks = []

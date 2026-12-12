@@ -270,8 +270,32 @@ def _track(lane, family):
     return WORK_TRACK.get(_REPLACEMENTS.get(family, family))
 
 
+STAGES = ['kernel_anchor', 'metadata_complete', 'weight_enter', 'weight_exit', 'aiv1_enter', 'offsets_issue',
+ 'offsets_complete', 'jetty_enter', 'jetty_complete', 'scheduler_enter', 'pull_done',
+ 'mem_send_eligible', 'aiv0_send_enter', 'weight_drain_enter', 'weight_drain_complete',
+ 'send_offsets_complete', 'ready_wait_enter', 'ready_observed', 'send_metadata_issue',
+ 'send_metadata_complete', 'send_loop_exit', 'precombine_wait_enter', 'precombine_wait_complete',
+ 'reduce_enter', 'metadata_prefetch_issue', 'reset_issue_enter', 'reset_issue_end',
+ 'initial_reduce_credit_issue', 'reduce_poll_enter', 'shared_gate_enter', 'shared_gate_ready',
+ 'metadata_wait_enter', 'metadata_wait_complete', 'tail_probe_issue', 'tail_probe_complete',
+ 'first_payload_attempt', 'vf_retire_wait_enter', 'vf_retire_complete', 'first_output_store_issue',
+ 'reduce_exit', 'output_drain_enter', 'output_drain_complete', 'combine_visit_enter',
+ 'routed_fix_wait_enter', 'scheduler_exit', 'shared_fix_wait_enter', 'shared_ready_publish_issue',
+ 'shared_gate_first_miss']
+BLOCK_FIELDS = ['first_fix_wait', 'last_fix_complete', 'last_fix_credit_issue', 'last_ready_publish_issue',
+ 'first_send_ready', 'last_send_issue']
+ROW_FIELDS = ['payload_load_issue_or_wqe_built', 'wqe_flush_enter', 'wqe_dma_complete',
+ 'mte3_lock_issue_or_doorbell_enter']
+TOKEN_FIELDS = ['attempt', 'empty_wait_issue', 'payload_loads_issued', 'vf_and_check_issued', 'vf_scalar_wait_enter',
+ 'vf_scalar_wait_complete', 'output_store_issue', 'reserved', 'first_attempt', 'first_empty_wait_issue',
+ 'first_payload_loads_issued', 'first_vf_and_check_issued', 'first_vf_scalar_wait_enter',
+ 'first_vf_scalar_wait_complete', 'reserved14', 'reserved15']
+
+
 def decode_token_timeline(raw, events, rank, alignment):
     """Decode the BS128/top6 diagnostic for one aligned launch."""
+    if alignment is None:
+        raise ValueError('token timeline requires clock alignment')
     origin = alignment.get('combine_release_cycle', alignment['reference_cycle'])
 
     def read(lane, field):
@@ -279,13 +303,28 @@ def decode_token_timeline(raw, events, rank, alignment):
         value = int(raw[N_TIMING_COUNT_END + lane * TAGS_PER_CORE + family * MAX_TAGGED_ITER + field])
         return (value + alignment['offset_cycles'] - origin) / CYCLES_PER_US if value else None
 
-    tokens, sends, probes = {}, {}, {}
+    tokens, sends, probes, lanes = {}, {}, {}, {}
     for lane in range(N_CORE_COUNT):
         core, sub = divmod(lane, 3)
         if sub == 0:
             if rank == 0 and core < 12:
                 probes[core] = [read(lane, field) for field in range(4)]
             continue
+        schema_slot = N_TIMING_COUNT_END + lane * TAGS_PER_CORE + 2 * MAX_TAGGED_ITER
+        schema = int(raw[schema_slot + 79])
+        if schema == 2:
+            stages = {name: read(lane, 80 + i) for i, name in enumerate(STAGES)}
+            stages.update(poll_epilogue_enter=read(lane, 76), poll_epilogue_complete=read(lane, 77))
+            blocks = {str(block): {name: read(lane, 128 + block * 6 + i)
+                                  for i, name in enumerate(BLOCK_FIELDS)} for block in range(7)}
+            row_details = {str(route): {name: read(lane, 176 + route * 4 + i)
+                                      for i, name in enumerate(ROW_FIELDS)} for route in range(12)
+                           if read(lane, 32 + route) is not None}
+            token_details = {str(group * 64 + core * 2 + sub - 1):
+                             {name: read(lane, 224 + group * 16 + i) for i, name in enumerate(TOKEN_FIELDS)
+                              if not name.startswith('reserved')} for group in range(2)}
+            lanes[f'AIV{sub-1}:{core}'] = dict(stages=stages, blocks=blocks, rows=row_details, tokens=token_details,
+                                              backend=int(raw[schema_slot + 78]))
         for group in range(2):
             token = group * 64 + core * 2 + sub - 1
             marks = [read(lane, 8 * group + field) for field in range(6)]
@@ -304,7 +343,12 @@ def decode_token_timeline(raw, events, rank, alignment):
         raise ValueError(f'missing backend evidence for rank {rank}')
     return dict(rank=rank, backend=backend, origin=origin, error_us=alignment['error_bound_cycles']/CYCLES_PER_US,
                 first=first, first_marks=tokens[first], sampled={k: tokens[k] for k in (0, 127)},
-                probes=probes, sends=sends)
+                probes=probes, sends=sends, tokens=tokens, lanes=lanes,
+                semantics=dict(confirmed='V->S completion observed and sentinel-free sum in UB; output GM store follows',
+                               issue='scalar submission, including pipeline wait submission; not DMA completion',
+                               probe='sequential scalar observations; late probe yields upper bounds, not arrival time',
+                               blocks='0..5 routed; 6 shared. last FIX is local to this core, not global block ready',
+                               output_complete='lane output_drain_complete bounds completion of all its output stores'))
 
 
 def export_trace(raw, directory, rank=0, clock_alignment=None):

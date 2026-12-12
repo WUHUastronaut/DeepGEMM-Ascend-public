@@ -6,11 +6,78 @@
 namespace deep_gemm::mega_moe {
 using namespace AscendTimer;
 
+// Compact BS128 diagnostic plane: unused v11 tag family, no new fences.
+// 0..75 retain the original token/row observations; 78 backend, 79 schema.
+namespace diagnostic {
+constexpr uint32_t poll_epilogue_enter = 76, poll_epilogue_complete = 77;
+constexpr uint32_t kernel_anchor = 80;
+constexpr uint32_t metadata_complete = 81;
+constexpr uint32_t weight_enter = 82;
+constexpr uint32_t weight_exit = 83;
+constexpr uint32_t aiv1_enter = 84;
+constexpr uint32_t offsets_issue = 85;
+constexpr uint32_t offsets_complete = 86;
+constexpr uint32_t jetty_enter = 87;
+constexpr uint32_t jetty_complete = 88;
+constexpr uint32_t scheduler_enter = 89;
+constexpr uint32_t pull_done = 90;
+constexpr uint32_t mem_send_eligible = 91;
+constexpr uint32_t aiv0_send_enter = 92;
+constexpr uint32_t weight_drain_enter = 93;
+constexpr uint32_t weight_drain_complete = 94;
+constexpr uint32_t send_offsets_complete = 95;
+constexpr uint32_t ready_wait_enter = 96;
+constexpr uint32_t ready_observed = 97;
+constexpr uint32_t send_metadata_issue = 98;
+constexpr uint32_t send_metadata_complete = 99;
+constexpr uint32_t send_loop_exit = 100;
+constexpr uint32_t precombine_wait_enter = 101;
+constexpr uint32_t precombine_wait_complete = 102;
+constexpr uint32_t reduce_enter = 103;
+constexpr uint32_t metadata_prefetch_issue = 104;
+constexpr uint32_t reset_issue_enter = 105;
+constexpr uint32_t reset_issue_end = 106;
+constexpr uint32_t initial_reduce_credit_issue = 107;
+constexpr uint32_t reduce_poll_enter = 108;
+constexpr uint32_t shared_gate_enter = 109;
+constexpr uint32_t shared_gate_ready = 110;
+constexpr uint32_t metadata_wait_enter = 111;
+constexpr uint32_t metadata_wait_complete = 112;
+constexpr uint32_t tail_probe_issue = 113;
+constexpr uint32_t tail_probe_complete = 114;
+constexpr uint32_t first_payload_attempt = 115;
+constexpr uint32_t vf_retire_wait_enter = 116;
+constexpr uint32_t vf_retire_complete = 117;
+constexpr uint32_t first_output_store_issue = 118;
+constexpr uint32_t reduce_exit = 119;
+constexpr uint32_t output_drain_enter = 120;
+constexpr uint32_t output_drain_complete = 121;
+constexpr uint32_t combine_visit_enter = 122;
+constexpr uint32_t routed_fix_wait_enter = 123;
+constexpr uint32_t scheduler_exit = 124;
+constexpr uint32_t shared_fix_wait_enter = 125;
+constexpr uint32_t shared_ready_publish_issue = 126;
+constexpr uint32_t shared_gate_first_miss = 127;
+// Blocks 0..5 routed, 6 shared: first FIX wait, last FIX completion,
+// last credit issue, last ready publication, first send-ready, last send issue.
+constexpr uint32_t block_base = 128, block_stride = 6, block_count = 8;
+// Per sampled route: MTE2 issue / WQE constructed, flush, WQE DMA done,
+// MTE3 lock issue / doorbell entry. These are scalar timestamps.
+constexpr uint32_t row_base = 176, row_stride = 4;
+// Per local token (two at BS128): matching successful attempt details,
+// plus first-ever attempt timestamps. Output completion is only lane drain.
+constexpr uint32_t token_base = 224, token_stride = 16;
+static_assert(token_base + 2 * token_stride == MAX_TAGGED_ITER);
+}
+
 template <bool Enabled>
 class PipelineTimer {
     __gm__ int64_t* data_;
     uint32_t lane_;
     uint32_t counts_[DYNAMIC_TYPE_COUNT_ENUM]{};
+#if DG_ARRIVAL_PROBE
+    uint64_t diagnostic_seen_[4]{};
+#endif
 
     __aicore__ void write(uint32_t slot, bool end) {
         asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end,
@@ -28,12 +95,33 @@ public:
 #endif
     // BS128 diagnostic uses an otherwise unused tag family on each lane.
     __aicore__ void arrival_store(uint32_t field, int64_t cycle) {
-        if (data_ == nullptr || field >= MAX_TAGGED_ITER) return;
+        if (data_ == nullptr || lane_ >= N_CORE_COUNT || field >= MAX_TAGGED_ITER) return;
         const uint32_t family = lane_ % 3 == 0 ? 0 : 2;
         asc_store_dev(data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + family * MAX_TAGGED_ITER + field,
                       cycle);
     }
     __aicore__ void arrival_mark(uint32_t field) { arrival_store(field, asc_get_system_cycle()); }
+    __aicore__ void diagnostic_mark(uint32_t field) {
+#if DG_ARRIVAL_PROBE
+        arrival_mark(field);
+#endif
+    }
+    __aicore__ void diagnostic_once(uint32_t field) {
+#if DG_ARRIVAL_PROBE
+        if (data_ == nullptr || lane_ >= N_CORE_COUNT || field >= MAX_TAGGED_ITER) return;
+        const uint64_t bit = uint64_t{1} << (field % 64);
+        if (!(diagnostic_seen_[field / 64] & bit)) {
+            diagnostic_seen_[field / 64] |= bit;
+            arrival_mark(field);
+        }
+#endif
+    }
+    __aicore__ void diagnostic_block(uint32_t block, uint32_t field, bool first = false) {
+        if (block < diagnostic::block_count && field < diagnostic::block_stride) {
+            const auto slot = diagnostic::block_base + block * diagnostic::block_stride + field;
+            if (first) diagnostic_once(slot); else diagnostic_mark(slot);
+        }
+    }
     __aicore__ void start(FixedTiming type) {
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
             write(type, false);
@@ -106,6 +194,9 @@ public:
     __aicore__ PipelineTimer(__gm__ int64_t*, uint32_t) {}
     __aicore__ void arrival_store(uint32_t, int64_t) {}
     __aicore__ void arrival_mark(uint32_t) {}
+    __aicore__ void diagnostic_mark(uint32_t) {}
+    __aicore__ void diagnostic_once(uint32_t) {}
+    __aicore__ void diagnostic_block(uint32_t, uint32_t, bool = false) {}
     __aicore__ void start(FixedTiming) {}
     __aicore__ void end(FixedTiming) {}
     __aicore__ uint32_t begin(DynamicTimingType) { return 0; }

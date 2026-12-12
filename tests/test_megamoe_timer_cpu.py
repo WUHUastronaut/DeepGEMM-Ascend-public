@@ -51,6 +51,48 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_detailed_timeline_preserves_token_identity_and_completion_semantics(self):
+        raw = Raw()
+        for lane in range(timer.N_CORE_COUNT):
+            core, sub = divmod(lane, 3)
+            if not sub:
+                continue
+            base = timer.N_TIMING_COUNT_END + lane * timer.TAGS_PER_CORE + 2 * timer.MAX_TAGGED_ITER
+            raw.data[base + 78], raw.data[base + 79] = 2, 2
+            for group in range(2):
+                # Successful attempt, wait issue, VF issue, confirmed, first attempt, no miss.
+                for offset, value in enumerate([1100, 1120, 1200, 1400 + group, 1050, 0]):
+                    raw.data[base + 8 * group + offset] = value
+                raw.data[base + 224 + group * 16 + 5] = 1380 + group
+                raw.data[base + 224 + group * 16 + 6] = 1450 + group
+            raw.data[base + 108] = 1000
+            raw.data[base + 110] = 1080
+        raw.event(2, 'AIV_COMBINE_URMA_SEND', 1100, 1250)
+        events = timer._decode(raw, 0)[1]
+        result = timer.decode_token_timeline(raw, events, 0, dict(
+            reference_cycle=1000, offset_cycles=0, error_bound_cycles=20))
+        self.assertEqual(set(result['tokens']), set(range(128)))
+        self.assertEqual(len(result['lanes']), 64)
+        lane = result['lanes']['AIV0:0']
+        self.assertEqual(set(lane['tokens']), {'0', '64'})
+        self.assertEqual(lane['stages']['reduce_poll_enter'], 0)
+        self.assertIsNone(lane['stages']['weight_enter'])
+        self.assertLess(lane['tokens']['0']['vf_scalar_wait_complete'], result['tokens'][0][3])
+        self.assertLess(result['tokens'][0][3], lane['tokens']['0']['output_store_issue'])
+        self.assertIn('UB', result['semantics']['confirmed'])
+        with self.assertRaisesRegex(ValueError, 'clock alignment'):
+            timer.decode_token_timeline(raw, events, 0, None)
+
+    def test_diagnostic_field_ranges_match_device_schema(self):
+        import re
+        header = (Path(__file__).resolve().parents[1] /
+                  'deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp').read_text()
+        for index, name in enumerate(timer.STAGES):
+            self.assertRegex(header, rf'constexpr uint32_t {name} = {80 + index};')
+        self.assertEqual(128 + 8 * len(timer.BLOCK_FIELDS), 176)
+        self.assertEqual(176 + 12 * len(timer.ROW_FIELDS), 224)
+        self.assertEqual(224 + 2 * len(timer.TOKEN_FIELDS), timer.MAX_TAGGED_ITER)
+
     def test_arrival_events_and_release_word(self):
         raw = Raw()
         self.assertGreaterEqual(timer.VERSION_OFFSET - 1, 2 * (
