@@ -4,6 +4,7 @@
 #endif
 
 #include <deep_gemm/ascend.hpp>
+#include <deep_gemm/comm/combine_urma.hpp>
 #include <deep_gemm/comm/mega_moe.hpp>
 #include <deep_gemm/dispatch_pair.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
@@ -1610,13 +1611,37 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
-    constexpr uint32_t num_push_stages_in_ub = (kPushUBEnd - ub_push_token.addr) / ub_push_token.size_per_stage();
+    static_assert(BLOCK_M % kNumAICores == 0);
+    constexpr uint32_t kMaxOwnedRowsPerBlock = BLOCK_M / kNumAICores;
+#if DEEP_GEMM_COMBINE_URMA
+    constexpr uint32_t kUrmaPushStages = 3;
+    using JettyState = urma::State<kConfig.num_ranks>;
+    constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(kUrmaPushStages), uint32_t{32});
+    constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
+    constexpr uint32_t wqe_end_addr = wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes;
+    static_assert(wqe_end_addr <= UBSizeBytes, "URMA WQE UB overflow");
+    // V0 Dispatch and Combine visit the same owned rows. Keep their routing metadata in UB.
+    constexpr uint32_t kCombineMetaCacheBlocks = comm::combine_urma_meta_cache_blocks(
+        kConfig.pod_union_sync == layout::PodUnionSync::kOff, wqe_end_addr, kPushUBEnd, kMaxOwnedRowsPerBlock);
+#else
+    constexpr uint32_t kCombineMetaCacheBlocks = 0;
+#endif
+    constexpr uint32_t kCombineMetaCacheBytes = kCombineMetaCacheBlocks
+        ? aligned(kCombineMetaCacheBlocks * kMaxOwnedRowsPerBlock * static_cast<uint32_t>(sizeof(uint32_t)), kDataBlockBytes)
+        : 0;
+    [[maybe_unused]] constexpr ub_ptr<uint32_t> ub_src_metadata(
+        kCombineMetaCacheBlocks ? kCombineMetaCacheBlocks : 1,
+        kMaxOwnedRowsPerBlock,
+        kPushUBEnd - kCombineMetaCacheBytes);
+    constexpr uint32_t num_push_stages_in_ub = (kPushUBEnd - kCombineMetaCacheBytes - ub_push_token.addr) / ub_push_token.size_per_stage();
     constexpr uint32_t num_push_stages =
 #if DEEP_GEMM_COMBINE_URMA
-        3;
+        kUrmaPushStages;
 #else
         kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
 #endif
+    static_assert(num_push_stages >= kNumPushStagesWithEarlyReduce, "AIV1 push stage overflow");
+    static_assert(ub_push_token.offset(num_push_stages) <= kPushUBEnd - kCombineMetaCacheBytes, "AIV1 push/meta UB overlap");
 
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
@@ -1643,11 +1668,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 #if DEEP_GEMM_COMBINE_URMA
     static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
-    using JettyState = urma::State<kConfig.num_ranks>;
-    constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
-    constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
-    static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
@@ -1943,15 +1964,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (rows == 2)
                 notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
 
-            const auto store_route = [&](uint64_t dst, uint64_t metadata) __aicore__ {
+            const auto store_route = [&](uint32_t row_in_block, uint64_t dst, uint64_t metadata) __aicore__ {
                 const uint32_t topk_idx = static_cast<uint32_t>(metadata);
                 const uint64_t combine_m_idx = kConfig.get_combine_m_idx(topk_idx % kConfig.num_topk, topk_idx / kConfig.num_topk);
+                const uint32_t packed_src_metadata = static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24);
                 asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, dst), static_cast<uint32_t>(metadata >> 32));
-                asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, dst), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
+                if constexpr (kCombineMetaCacheBlocks > 0) {
+                    if (pull.pool_block_idx < kCombineMetaCacheBlocks) {
+                        ub_src_metadata.ptr()[pull.pool_block_idx * kMaxOwnedRowsPerBlock + row_in_block / kNumAICores] = packed_src_metadata;
+                        return;
+                    }
+                }
+                asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, dst), packed_src_metadata);
             };
-            store_route(pool_m_idx, token_metadata);
+            store_route(m_idx_in_block, pool_m_idx, token_metadata);
             if (rows == 2)
-                store_route(pool_m_idx + kNumAICores, second_metadata);
+                store_route(m_idx_in_block + kNumAICores, pool_m_idx + kNumAICores, second_metadata);
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
@@ -2166,6 +2194,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
+        const auto load_combine_metadata = [&](uint32_t row_in_block) __aicore__ -> uint32_t {
+            if constexpr (kCombineMetaCacheBlocks > 0) {
+                if (pool_block_idx < kCombineMetaCacheBlocks)
+                    return ub_src_metadata.ptr()[pool_block_idx * kMaxOwnedRowsPerBlock + row_in_block / kNumAICores];
+            }
+            return asc_load_dev(src_metadata_base + row_in_block);
+        };
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
@@ -2173,7 +2208,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t stage_idx = push.stage_idx;
             if (++ push.stage_idx == num_push_stages)
                 push.stage_idx = 0;
-            const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
+            const uint32_t combine_metadata = load_combine_metadata(m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
             const uint32_t dst_rank_idx = combine_metadata >> 24;
