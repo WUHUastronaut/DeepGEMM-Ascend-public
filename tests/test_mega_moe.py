@@ -8,6 +8,7 @@ from itertools import groupby, product
 from pathlib import Path
 import sys
 from statistics import median
+from time import perf_counter_ns
 
 import torch
 import torch.distributed as dist
@@ -380,9 +381,28 @@ def compare_final_reduce(case, case_dir, rank, case_idx):
     assert valid.item(), 'final reduce policies produced different or non-finite output'
 
     p50 = {}
+    call_p50 = {}
     for policy, flag in policies:
         os.environ['DG_FINAL_REDUCE_WAIT_ALL'] = flag
         sample = case_dir / policy / f'rank{rank:04d}_msprof.csv'
+        if case.clock_align is None:
+            call_us = []
+            for iteration in range(40):
+                dist.barrier(group=group)
+                torch.npu.synchronize()
+                start = perf_counter_ns()
+                case.run_fused(low_latency=True)
+                torch.npu.synchronize()
+                if iteration >= 10:
+                    call_us.append((perf_counter_ns() - start) / 1000)
+            sample.parent.mkdir(parents=True, exist_ok=True)
+            with sample.with_name(f'rank{rank:04d}_call.csv').open('w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(('iteration', 'duration_us'))
+                writer.writerows(enumerate(call_us, 1))
+            rank_max = torch.tensor(call_us, dtype=torch.float32, device=case.y.device)
+            dist.all_reduce(rank_max, op=dist.ReduceOp.MAX, group=group)
+            call_p50[policy] = median(rank_max.cpu().tolist())
         bench_msprof(partial(case.run_fused, low_latency=True), kernel_names='mega_moe_impl',
                      backend='fast', num_warmups=10, num_tests=30,
                      barrier_comm_profiling=True, sample_csv=sample)
@@ -396,6 +416,9 @@ def compare_final_reduce(case, case_dir, rank, case_idx):
         result = dict(tokens_per_rank=case.y.size(0), ranks=group.size(), samples=30,
                       output_bitwise_equal=True, p50_us=p50,
                       token_ready_speedup=p50['all_ready'] / p50['token_ready'])
+        if call_p50:
+            result['call_p50_us'] = call_p50
+            result['call_speedup'] = call_p50['all_ready'] / call_p50['token_ready']
         (case_dir / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
         print(json.dumps(result), flush=True)
 
