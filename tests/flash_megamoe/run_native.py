@@ -141,15 +141,32 @@ def main():
     base_out = y.clone()
     timer = allocate_timer(y.device)
     # The timer-enabled kernel is a separate JIT specialization.
-    align = ClockAlign(group, 200000)
+    align = ClockAlign(group, 1500000)
     with align.launch("Flash MegaMoE timer1 warmup") as (_, release):
         forward(timer, before_launch=release)
     torch.npu.synchronize()
     timer.zero_()
+    if buf._combine_urma_rows is None:
+        raise RuntimeError("Flash LL capture requires prepared URMA V0 channels")
+    buf._combine_urma_rows.fill_(-1)
     with align.launch("Flash MegaMoE timer1") as (alignment, release):
         forward(timer, before_launch=release)
     torch.npu.synchronize()
     torch.testing.assert_close(y,base_out,rtol=.02,atol=.01)
+    # Compare hardware-issued remote writes with the physical (including replica) route.
+    hosts = [None] * ep
+    dist.all_gather_object(hosts, Path("/proc/sys/kernel/random/boot_id").read_text().strip(), group=cpu_group)
+    counts = torch.bincount(physical.flatten() // (local + red), minlength=ep)
+    single_host = len(set(hosts)) == 1
+    for peer in range(ep):
+        if (peer == rank if single_host else hosts[peer] == hosts[rank]):
+            counts[peer] = 0
+    dist.all_reduce(counts, group=cpu_group)
+    issued = buf._combine_urma_rows.cpu()
+    expected = int(counts[rank])
+    if (issued < 0).any() or int(issued.sum()) != expected:
+        raise RuntimeError(f"rank {rank}: expected {expected} URMA V0 rows, got {issued.tolist()}")
+    metrics.update(combine="URMA_V0", urma_rows=int(issued.sum()), expected_urma_rows=expected)
     raw_timer = timer.cpu().numpy().reshape(-1)
     # Save the entire native timer losslessly. The fixed-capacity trace is mostly unused.
     import gzip

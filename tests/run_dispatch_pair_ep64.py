@@ -260,7 +260,6 @@ def rank_worker(local_rank, run, package, out):
     node_rank = int(os.environ["RANK"])
     need(rank == node_rank * LOCAL + local_rank, f"Rank {rank} does not match the verified node ordering")
     # READY verifies eight different boot IDs before these contiguous rank groups are used.
-    rank_hosts = [r // LOCAL for r in range(world)]
     model = dict(hidden=5120, intermediate_hidden=2304, num_experts=384, num_topk=6, num_shared_experts=1)
     need(cfg.get("union_sync") is None, "This runner requires a V0 manifest")
     try:
@@ -295,7 +294,7 @@ def rank_worker(local_rank, run, package, out):
                 before = case.y.view(torch.int16).cpu().clone()
                 expected_counts = stats.cpu().tolist()
                 print(f"Rank {rank}: MTE reference ready", flush=True)
-                ctp_rows = base.prepare_combine_urma(rank_hosts)
+                ctp_rows = base._combine_urma_rows
                 if local_rank == 0:
                     ds._C.set_dry_run(True)
                     try:

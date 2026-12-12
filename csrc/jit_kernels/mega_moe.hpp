@@ -31,21 +31,13 @@ struct MegaMoEArgs {
 static void launch_mega_moe(const MegaMoEArgs& args) {
     const auto& workspace = args.workspace;
     const auto& config = workspace.config;
-    const auto num_local_experts = config.num_experts / config.num_ranks;
-    bool is_low_latency = false;
-    if (args.low_latency.has_value()) {
-        is_low_latency = args.low_latency.value();
-        if (is_low_latency)
-            DJ_HOST_ASSERT(args.num_tokens <= mega_moe::layout::kNumFastSrcSlotsPerExpert);
-    } else {
-        // Derive a cross-rank-consistent default from registered capacity.
-        const auto num_expected_m_blocks = num_local_experts *
-            ceil_div(uint64_t{config.num_max_tokens_per_rank} * config.num_topk,
-                     uint64_t{num_local_experts} * mega_moe::layout::BLOCK_M);
-        is_low_latency = args.urma_channels != nullptr and
-                         num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
-                         num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
-    }
+    // Select one schedule for the entire group, including ranks with zero local tokens.
+    // LL's per-expert fast metadata has a fixed capacity; larger prefill buffers use HT.
+    const bool is_low_latency = args.low_latency.value_or(
+        args.urma_channels != nullptr and
+        config.num_max_tokens_per_rank <= mega_moe::layout::kNumFastSrcSlotsPerExpert);
+    if (is_low_latency)
+        DJ_HOST_ASSERT(args.num_tokens <= mega_moe::layout::kNumFastSrcSlotsPerExpert);
     DJ_HOST_ASSERT(!is_low_latency or (mega_moe::layout::supports_combine_urma(config.num_ranks) and
                                       args.urma_channels != nullptr and args.urma_rows != nullptr),
                    "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");

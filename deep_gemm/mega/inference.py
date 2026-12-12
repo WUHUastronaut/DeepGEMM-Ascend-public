@@ -76,7 +76,7 @@ class SymmBuffer:
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, 0)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -93,6 +93,7 @@ class SymmBuffer:
          self.shared_l1_acts, self.shared_l1_acts_sf, self.shared_l2_acts, self.shared_l2_acts_sf,
          self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf,
          self._expert_recv_count, self.x_A4, self.x_A4_sf) = slice_input_buffers(self.handle)
+        self._combine_urma_rows = None if base is None else base._combine_urma_rows
         if base is None:
             if group.size() in (8, 16, 32, 64):
                 # A kernel boot ID identifies the host even with per-container hostnames.
@@ -100,7 +101,7 @@ class SymmBuffer:
                 dist.all_gather_object(hosts, Path('/proc/sys/kernel/random/boot_id').read_text().strip(), group=group)
                 rank_hosts = _urma_rank_hosts(hosts)
                 if rank_hosts is not None:
-                    self.handle.prepare_combine_urma(rank_hosts)
+                    self._combine_urma_rows = self.handle._prepare_combine_urma(rank_hosts)
             torch.npu.synchronize()
             dist.barrier(group)
 
@@ -108,6 +109,7 @@ class SymmBuffer:
         """Drop this owner's references; views require another live owner of the allocation."""
         self.handle = None
         self.buffer = None
+        self._combine_urma_rows = None
         self.group = None
         self.x = self.x_sf = self.x_A4 = self.x_A4_sf = None
         self.topk_idx = self.topk_weights = None
@@ -132,19 +134,6 @@ class SymmBuffer:
     def transform_weights(self, l1_weights, l2_weights):
         """Prepare routed or shared weights for the dtype of this buffer."""
         return transform_weights_for_mega_moe(l1_weights, l2_weights, input_dtype=self.input_dtype)
-
-    def prepare_combine_urma(self, rank_hosts: list[int] | None = None) -> torch.Tensor:
-        """Collectively prepare LL Combine channels. For multi-host EP, pass the same host-ID list on all ranks.
-
-        Hosts must have equal rank counts. Local EP8 may omit the list to use the intra-host CTP path.
-        """
-        assert self.handle is not None
-        hosts = _urma_rank_hosts(rank_hosts) if rank_hosts else []
-        if hosts is None:
-            raise ValueError('Combine URMA requires equal power-of-two rank counts per host, or local EP8')
-        rows = self.handle.prepare_combine_urma(hosts)
-        dist.barrier(self.group)
-        return rows
 
     @property
     def num_bytes(self) -> int:
