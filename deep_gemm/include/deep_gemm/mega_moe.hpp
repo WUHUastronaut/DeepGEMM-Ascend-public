@@ -805,6 +805,54 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         uint32_t idle_backoff = 32u;
         // 这段包含轮询、预取和归约发射，不是纯等待。
         timer.start(AIV_FINAL_REDUCE_POLL);
+#if DEEP_GEMM_FINAL_REDUCE_WAIT_ALL
+        if (reduce.num_remaining_tokens > 0) {
+            const auto epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
+            const auto bank = kWorkspace.combine_input.get_ptr(buffer, active_bank * kWorkspace.combine_bank_elems);
+            constexpr uint32_t kProbeChannels = ub_reduce_inputs.shape_n;
+            const auto scratch = ub_reduce_inputs[0].ptr();
+            notify<PIPE_MTE3, PIPE_MTE2>(kTokenMetaUBEmpty);
+            wait<PIPE_MTE3, PIPE_MTE2>(kTokenMetaUBEmpty);
+            const auto status = reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status.ptr());
+            // Scan each owned row without issuing arithmetic or stores. Retry only the missing chunk.
+            for (uint32_t tok = aiv_idx; tok < num_tokens; tok += kNumAIVs) {
+                for (uint32_t slot = 0; slot < kConfig.num_topk; ++slot) {
+                    const auto metadata = asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(buffer, tok * kConfig.num_topk + slot));
+                    if (metadata == ~uint32_t{0})
+                        continue;
+                    const auto row = bank + kConfig.get_combine_m_idx(slot, tok) * kConfig.hidden;
+                    for (uint32_t ch = 0; ch < kConfig.hidden; ch += kProbeChannels) {
+                        const uint32_t n = min(kConfig.hidden - ch, kProbeChannels);
+                        comm::wait_until([&]() __aicore__ {
+                            poll_epilogue();
+                            copy_gm_to_ub(scratch, row + ch, 1, n, n * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                            notify<PIPE_MTE2, PIPE_V>(kSentinelLoaded);
+                            wait<PIPE_MTE2, PIPE_V>(kSentinelLoaded);
+                            vf_check_sentinel(scratch, n, ub_sentinel_status.ptr(), 0);
+                            notify<PIPE_V, PIPE_S>(kSentinelChecked);
+                            wait<PIPE_V, PIPE_S>(kSentinelChecked);
+                            if (status[0] != layout::kCombineSentinelBF16)
+                                return true;
+                            comm::backoff();
+                            return false;
+                        }, [&]() __aicore__ { comm::print_peer_timeout(rank_idx, aiv_idx, metadata >> 24, tok, false); });
+                    }
+                }
+            }
+
+            asc_store_dev(kWorkspace.reduce_ready_epoch.get_ptr(buffer, aiv_idx), epoch);
+            // Only AIVs owning tokens publish. Empty AIVs continue servicing the epilogue below.
+            for (uint32_t owner = 0; owner < min(num_tokens, kNumAIVs); ++owner) {
+                comm::wait_until([&]() __aicore__ {
+                    if (asc_load_dev(kWorkspace.reduce_ready_epoch.get_ptr(buffer, owner)) == epoch)
+                        return true;
+                    poll_epilogue();
+                    comm::backoff();
+                    return false;
+                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+            }
+        }
+#endif
         comm::wait_until([&]() __aicore__ {
             const bool epilogue_done = poll_epilogue();
             if (reduce.num_remaining_tokens == 0) {

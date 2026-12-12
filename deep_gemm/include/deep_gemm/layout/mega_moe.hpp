@@ -288,6 +288,8 @@ public:
     const uint64_t combine_bank_elems = combine_geometry.bank_elems();
     Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
 
+    Buffer<uint64_t, kL2SectorBytes> reduce_ready_epoch{next_offset, kNumAIVs};
+
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
