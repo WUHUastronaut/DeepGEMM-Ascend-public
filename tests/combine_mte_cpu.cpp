@@ -97,6 +97,33 @@ static void test_64aiv_bijection_and_balance() {
     }
 }
 
+// Cover every irregular tail exactly once and use metadata cached by this core.
+static void test_aiv1_only_bijection_and_cache() {
+    for (uint32_t valid_m = 0; valid_m <= 256; ++valid_m) {
+        for (uint32_t rank = 0; rank < 64; ++rank) {
+            for (uint32_t block = 0; block < 8; ++block) {
+                std::vector<uint8_t> seen(valid_m, 0);
+                for (uint32_t core = 0; core < kNumAICores; ++core) {
+                    const uint32_t rows = combine_mte_burst_rows(core, valid_m, kNumAICores, 256 / kNumAICores);
+                    const uint32_t stride = combine_mte_perm_stride(rows);
+                    uint32_t perm = combine_mte_perm_start(rank, block, rows);
+                    for (uint32_t i = 0; i < rows; ++i) {
+                        const uint32_t row = core + perm * kNumAICores;
+                        assert(row < valid_m && seen[row]++ == 0);
+                        assert(row % kNumAICores == core);
+                        const uint32_t cache_slot = row / kNumAICores;
+                        assert(cache_slot < 256 / kNumAICores);
+                        assert(core + cache_slot * kNumAICores == row);
+                        perm += stride;
+                        if (perm >= rows) perm -= rows;
+                    }
+                }
+                for (uint8_t count : seen) assert(count == 1);
+            }
+        }
+    }
+}
+
 static void test_ub_sizing_h5120() {
     // AIV1 UB for H=5120, BF16, num_ranks=64, BLOCK_M=256, kNumAICores=32
     constexpr uint32_t kAccum = 2 * 128 * 256 * 2;
@@ -197,6 +224,7 @@ int main() {
     test_perm_bijection();
     test_ready_block_batch_bijection();
     test_64aiv_bijection_and_balance();
+    test_aiv1_only_bijection_and_cache();
     test_ub_sizing_h5120();
     test_burst_rows();
     std::printf("combine_mte_cpu: PASS\n");

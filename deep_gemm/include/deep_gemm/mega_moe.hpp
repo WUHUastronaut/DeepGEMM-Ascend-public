@@ -1875,9 +1875,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
 #if !DEEP_GEMM_COMBINE_URMA
-    [[maybe_unused]] constexpr bool kEnable64AivMteCombine = kSentinel and not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m;
+    [[maybe_unused]] constexpr bool kUseBatchedMteCombine = kSentinel and not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m;
 #else
-    [[maybe_unused]] constexpr bool kEnable64AivMteCombine = false;
+    [[maybe_unused]] constexpr bool kUseBatchedMteCombine = false;
 #endif
     timer.diagnostic_once(diagnostic::aiv1_enter);
     const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
@@ -2313,7 +2313,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 if constexpr (kCombineMetaCacheBlocks > 0) {
                     if (pull.pool_block_idx < kCombineMetaCacheBlocks) {
                         ub_src_metadata.ptr()[pull.pool_block_idx * kMaxOwnedRowsPerBlock + row_in_block / kNumAICores] = packed_src_metadata;
-                        if constexpr (not kEnable64AivMteCombine)
+                        if constexpr (not kUseBatchedMteCombine)
                             return;
                     }
                 }
@@ -2821,9 +2821,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
     };
 #if !DEEP_GEMM_COMBINE_URMA
-    // Cross-block rank-staggered MTE Combine burst for AIV1's half of the 64-AIV partition.
+    // AIV1 sends every row owned by its core, reusing the existing dispatch metadata cache.
     // Runs only after all Pull + Linear1 MTE3 stores have been issued, so cross-node MTE3 never stalls kLinear1Ready.
-    const auto advance_combine_push_64aiv = [&]() __aicore__ {
+    const auto advance_combine_push_aiv1 = [&]() __aicore__ {
 #if DG_RELEASE_COMBINE
         if (static_cast<int64_t>(asc_get_system_cycle()) < release) return;
 #endif
@@ -2850,8 +2850,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint32_t rel = comm::combine_mte_ready_block_offset(rank_idx, batch_count, step);
                 const uint32_t blk = batch_begin + rel;
                 const uint32_t valid_m = batch_valid_m[rel];
-                const uint32_t first_row = comm::combine_mte_64aiv_first_row(core_idx, 1u, blk);
-                const uint32_t owned_rows = comm::combine_mte_burst_rows(first_row, valid_m, kNumAIVs, BLOCK_M / kNumAIVs);
+                const uint32_t first_row = core_idx;
+                const uint32_t owned_rows = comm::combine_mte_burst_rows(first_row, valid_m, kNumAICores, kMaxOwnedRowsPerBlock);
                 if (owned_rows == 0)
                     continue;
                 timer.diagnostic_block(blk, 4, true);
@@ -2863,7 +2863,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint32_t perm_stride = comm::combine_mte_perm_stride(owned_rows);
                 uint32_t perm_idx = comm::combine_mte_perm_start(rank_idx, blk, owned_rows);
                 for (uint32_t k = 0; k < owned_rows; ++ k) {
-                    const uint32_t m_idx_in_block = first_row + perm_idx * kNumAIVs;
+                    const uint32_t m_idx_in_block = first_row + perm_idx * kNumAICores;
                     perm_idx += perm_stride;
                     if (perm_idx >= owned_rows)
                         perm_idx -= owned_rows;
@@ -2939,9 +2939,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_combine_completion();
 
 #if !DEEP_GEMM_COMBINE_URMA
-        // Once Pull + Linear1 are done in 64-AIV mode, drain all ready Combine blocks BEFORE advance_epilogue
+        // Once Pull + Linear1 are done in the batched MTE path, drain all ready Combine blocks BEFORE advance_epilogue
         // so ready MTE pushes are never stalled behind wait_intra_block(kLinear2Full).
-        if constexpr (kEnable64AivMteCombine) {
+        if constexpr (kUseBatchedMteCombine) {
             if (metadata_ready and num_routed_m_blocks > 0 and num_routed_m_blocks <= kConfig.get_num_ring_blocks() and
                 pull.pool_block_idx == num_routed_m_blocks and
                 epi.phase != sched::BlockPhase::kLinear1 and epi.phase != sched::BlockPhase::kSharedLinear1 and
@@ -2955,7 +2955,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     }
                 }
                 if (push.pool_block_idx < num_routed_m_blocks)
-                    advance_combine_push_64aiv();
+                    advance_combine_push_aiv1();
             }
         }
 #endif
@@ -2986,7 +2986,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             (kConfig.pod_union_fixed_m ? (v4_mixed and v4_pass == 0 ? v4_begin : v4_end) : phase_limit);
         const bool pull_finished = phase0_released and metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
 #if !DEEP_GEMM_COMBINE_URMA
-        const bool use_64aiv_mte = kEnable64AivMteCombine and metadata_ready and
+        const bool use_batched_mte = kUseBatchedMteCombine and metadata_ready and
             num_routed_m_blocks > 0 and num_routed_m_blocks <= kConfig.get_num_ring_blocks();
         const bool l1_and_pull_done = pull_finished and
             epi.phase != sched::BlockPhase::kLinear1 and epi.phase != sched::BlockPhase::kSharedLinear1 and
@@ -3017,9 +3017,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_dispatch_pull();
         // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
 #if !DEEP_GEMM_COMBINE_URMA
-        if (use_64aiv_mte) {
+        if (use_batched_mte) {
             if (l1_and_pull_done and push.pool_block_idx < push_limit)
-                advance_combine_push_64aiv();
+                advance_combine_push_aiv1();
         } else
 #endif
         if (metadata_ready and push.pool_block_idx < push_limit and
@@ -3293,13 +3293,17 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         timer.diagnostic_once(diagnostic::weight_exit);
 #endif
 #if !DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_NATIVE_A4
-        constexpr bool kEnable64AivMteCombine = kSentinel and not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m;
-        if constexpr (kEnable64AivMteCombine) {
+        constexpr bool kUseBatchedMteCombine = kSentinel and not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m;
+        if constexpr (kUseBatchedMteCombine) {
             if (num_routed_m_blocks > 0 and num_routed_m_blocks <= kConfig.get_num_ring_blocks()) {
                 constexpr auto kAiv0Layout = get_aiv0_combine_layout<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, kTimer>();
                 constexpr uint32_t kAiv0OverlapEndAddr = aiv0_combine_overlap_end_addr<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type>();
-                aiv0_combine_push<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type>(
-                    buffer, num_tokens, rank_idx, active_bank, num_routed_m_blocks, core_idx, sym_buffer, timer);
+                // AIV1 owns all sends. Retain the 64-AIV arm's reduce geometry and
+                // weight-store drain so this experiment only changes send ownership.
+                timer.diagnostic_once(diagnostic::weight_drain_enter);
+                notify<PIPE_MTE3, PIPE_S>(kCommDone);
+                wait<PIPE_MTE3, PIPE_S>(kCommDone);
+                timer.diagnostic_once(diagnostic::weight_drain_complete);
                 if constexpr (kAiv0Layout.overlap_reduce) {
                     if (num_tokens <= comm::kCombineMteOverlapMaxTokens) {
                         combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kAiv0OverlapEndAddr, true>(

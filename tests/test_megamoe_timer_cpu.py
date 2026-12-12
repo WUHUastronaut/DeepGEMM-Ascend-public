@@ -83,6 +83,17 @@ class TimerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'clock alignment'):
             timer.decode_token_timeline(raw, events, 0, None)
 
+        # MEM may assign every send to AIV1; absence of AIV0 send scopes is valid.
+        raw.event(2, 'AIV_COMBINE_BLOCK', 1100, 1250)
+        mem_events = [e for e in timer._decode(raw, 0)[1] if e[3] != 'AIV_COMBINE_URMA_SEND']
+        for lane in range(timer.N_CORE_COUNT):
+            if lane % 3:
+                raw.data[timer.N_TIMING_COUNT_END + lane * timer.TAGS_PER_CORE + 2 * timer.MAX_TAGGED_ITER + 78] = 1
+        result = timer.decode_token_timeline(raw, mem_events, 0, dict(
+            reference_cycle=1000, offset_cycles=0, error_bound_cycles=20))
+        self.assertEqual(result['backend'], 'mem')
+        self.assertFalse(any(e[3] == 'AIV_MTE_SEND_ISSUE' for e in mem_events))
+
     def test_diagnostic_field_ranges_match_device_schema(self):
         import re
         header = (Path(__file__).resolve().parents[1] /

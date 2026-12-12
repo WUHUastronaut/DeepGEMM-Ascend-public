@@ -39,3 +39,19 @@ Compare same rank, core, token and block. Report common-anchor offsets as well a
 interval durations; do not assume both runs reached the branch at the same time.
 `released` holds sending until a common scheduled cycle after GMM2 and changes
 pipeline overlap. It is a diagnostic control, not an end-to-end performance test.
+
+## AIV1-only MEM ownership experiment
+
+The experimental MEM arm assigns rows `core_idx + n * 32` to AIV1 and removes
+AIV0 send work. AIV0 still drains its weight stores before reusing UB, and keeps
+the previous arm's reduce geometry and overlap settings. AIV1 keeps its cached
+metadata, ready-block batching, row permutation, push buffers, sentinel receive
+and shared epilogue scheduling. GM metadata publication is retained for a narrow
+comparison even though AIV0 no longer consumes it.
+
+Compare against the parent 64-AIV MEM and its URMA control using identical
+inputs. Scan BS32/64/128 in one initialization per arm, report timer-off rank-max
+P50/P95, and use the BS128 normal timeline to compare weight exit, reduce entry,
+shared FIX completion, shared gate, metadata wait and token confirmation. Verify
+that AIV0 has no send records and that sampled MEM rows are sent only by AIV1.
+This is an experiment, not a validated replacement for the default backend.

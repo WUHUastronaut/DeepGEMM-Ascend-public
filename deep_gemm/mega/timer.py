@@ -339,7 +339,7 @@ def decode_token_timeline(raw, events, rank, alignment):
                 sends[route] = [selected, issued]
     first = min(tokens, key=lambda token: tokens[token][3])
     backend = 'urma' if any(e[3] == 'AIV_COMBINE_URMA_SEND' for e in events) else 'mem'
-    if backend == 'mem' and not any(e[3] == 'AIV_MTE_SEND_ISSUE' for e in events):
+    if backend == 'mem' and not any(e[3] in ('AIV_MTE_SEND_ISSUE', 'AIV_COMBINE_BLOCK') for e in events):
         raise ValueError(f'missing backend evidence for rank {rank}')
     return dict(rank=rank, backend=backend, origin=origin, error_us=alignment['error_bound_cycles']/CYCLES_PER_US,
                 first=first, first_marks=tokens[first], sampled={k: tokens[k] for k in (0, 127)},
