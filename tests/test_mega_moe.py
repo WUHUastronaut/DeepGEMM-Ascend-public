@@ -443,12 +443,18 @@ def test(local_rank, args):
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
                     alignment = None
+                    arrival = os.environ.get('DG_BENCH_ARRIVAL', 'off')
+                    if arrival != 'off':
+                        assert clock_align is not None and args.routing == 'balanced' and timer is not None
+                        expected = case.run_fused(low_latency=args.low_latency).clone()
                     for iteration in range(args.timer_warmups + 1):
                         if clock_align is not None:
-                            with clock_align.launch(f'case{case_idx}/launch{iteration}') as (alignment, before_launch):
+                            with clock_align.launch(f'case{case_idx}/launch{iteration}', timer if arrival == 'released' else None) as (alignment, before_launch):
                                 run_timed(before_launch=before_launch)
                         else:
                             run_timed()
+                    if arrival != 'off':
+                        assert torch.equal(case.y.view(torch.int16), expected.view(torch.int16)), 'instrumented output differs'
                     result_root = args.timer_dir if args.timer_dir is not None else args.samples_dir
                     trace_dir = result_root / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
                     if timer is not None:

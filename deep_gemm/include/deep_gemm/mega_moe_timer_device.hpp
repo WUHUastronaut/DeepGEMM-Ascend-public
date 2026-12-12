@@ -19,6 +19,13 @@ class PipelineTimer {
 
 public:
     __aicore__ PipelineTimer(__gm__ int64_t* data, uint32_t lane) : data_(data), lane_(lane) {}
+    // The v11 lane-zero padding word precedes its version field. The host fills it before launch.
+#if DG_RELEASE_COMBINE
+    __aicore__ int64_t release_cycle() const {
+        static_assert(VERSION_OFFSET - 1 >= (FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2);
+        return asc_load_dev(data_ + VERSION_OFFSET - 1);
+    }
+#endif
     __aicore__ void start(FixedTiming type) {
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
             write(type, false);

@@ -1,4 +1,7 @@
 #pragma once
+#ifndef DG_RELEASE_COMBINE
+#define DG_RELEASE_COMBINE 0
+#endif
 #ifndef DEEP_GEMM_NATIVE_A4
 #define DEEP_GEMM_NATIVE_A4 0
 #endif
@@ -489,6 +492,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 wait<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
                 auto& item = pending.items[idx];
                 if (sentinel_status[s] != layout::kCombineSentinelBF16) {
+#if DG_ARRIVAL_PROBE
+                    TimerScope<kTimer> confirmed(timer, AIC_GMM2_ISSUE);
+#endif
                     const auto ub_inputs = ub_reduce_inputs[s].ptr();
                     __ubuf__ rmsnorm_type* ub_output;
                     if constexpr (std::is_same_v<rmsnorm_type, float>)
@@ -672,6 +678,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 state.channel_idx = 0;
                 state.token_idx = next_token_idx;
                 state.reduced_token_mask[word_idx] |= token_bit;
+#if DG_ARRIVAL_PROBE
+                TimerScope<kTimer> confirmed(timer, AIC_GMM2_ISSUE);
+#endif
                 -- state.num_remaining_tokens;
             }
 
@@ -1225,6 +1234,10 @@ __aicore__ inline void aiv0_combine_push(__gm__ uint8_t* buffer, uint32_t num_to
     uint32_t stage_idx = 0;
     uint32_t next_block = 0;
 
+#if DG_RELEASE_COMBINE
+    const auto release = timer.release_cycle();
+    while (static_cast<int64_t>(asc_get_system_cycle()) < release) comm::backoff(32u);
+#endif
     while (next_block < num_routed_m_blocks) {
         // Expert row counts are available before GMM2 publishes its payload.
         // A lane with no row in the final block can start its reset and reduce.
@@ -1676,6 +1689,27 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 timer.annotate(AIC_GMM1_ISSUE, gemm_trace, pool_block_idx);
         }
     }
+#if DG_ARRIVAL_PROBE
+    // Observe complete payloads for token 0 and the last token from otherwise idle AICs.
+    // Both transports use identical readers. Each 512-byte sector has its own sentinel.
+    if (core_idx < 2) {
+        const uint32_t tok = core_idx == 0 ? 0 : num_tokens - 1;
+        const uint64_t bank = (asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
+        const auto input = kWorkspace.combine_input.get_ptr(buffer, bank * kWorkspace.combine_bank_elems);
+        constexpr uint32_t sector_words = 512 / sizeof(uint64_t);
+#if DG_RELEASE_COMBINE
+        const auto release = timer.release_cycle();
+        while (static_cast<int64_t>(asc_get_system_cycle()) < release) comm::backoff(32u);
+#endif
+        TimerScope<kTimer> visible(timer, AIV_REDUCE_ISSUE);
+        for (uint32_t slot = 0; slot < kConfig.num_topk; ++slot) {
+            const auto words = reinterpret_cast<__gm__ uint64_t*>(input + kConfig.get_combine_m_idx(slot, tok) * kConfig.hidden);
+            for (uint32_t end = sector_words; end <= kConfig.hidden * sizeof(bfloat16_t) / sizeof(uint64_t); end += sector_words)
+                comm::wait_until([&]() __aicore__ { return asc_ldcg(words + end - 1) != layout::kCombineSentinelU64; },
+                                 [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        }
+    }
+#endif
     timer.start(AIC_END_SYNC);
     if constexpr (kHasSharedExperts)
         asc_sync_data_barrier(DSB_DDR);
@@ -2341,8 +2375,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     CombinePushState push{.expert = {.rank_idx = rank_idx}, .m_idx_in_block = core_idx};
 
+#if DG_RELEASE_COMBINE
+    const auto release = timer.release_cycle();
+#endif
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
+#if DG_RELEASE_COMBINE
+        if (static_cast<int64_t>(asc_get_system_cycle()) < release) return;
+#endif
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
         if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
@@ -2620,6 +2660,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Cross-block rank-staggered MTE Combine burst for AIV1's half of the 64-AIV partition.
     // Runs only after all Pull + Linear1 MTE3 stores have been issued, so cross-node MTE3 never stalls kLinear1Ready.
     const auto advance_combine_push_64aiv = [&]() __aicore__ {
+#if DG_RELEASE_COMBINE
+        if (static_cast<int64_t>(asc_get_system_cycle()) < release) return;
+#endif
         while (push.pool_block_idx < num_routed_m_blocks) {
             if (not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
                                                      num_shared_m_blocks + push.pool_block_idx,
@@ -2736,7 +2779,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 #endif
 
-        advance_epilogue(not kLowLatency);
+        advance_epilogue(DG_RELEASE_COMBINE or not kLowLatency);
 
         if constexpr (kConfig.pod_union_phases) {
             if (metadata_ready and not phase0_released and pull.pool_block_idx == phase0_blocks and push.pool_block_idx == phase0_blocks) {

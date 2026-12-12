@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 
-from .timer import CYCLES_PER_US
+from .timer import CYCLES_PER_US, VERSION_OFFSET
 
 
 def estimate_offset(rows):
@@ -49,7 +49,7 @@ class ClockAlign:
         return peers.view(self.world, len(values)).cpu().tolist()
 
     @contextmanager
-    def launch(self, operation):
+    def launch(self, operation, combine_timer=None):
         import torch
         import torch.distributed as dist
         from .. import _C
@@ -82,6 +82,10 @@ class ClockAlign:
             reference_cycle = ((ranks[0][1] + self.lead_us * CYCLES_PER_US + tick - 1) // tick) * tick
             info.update(reference_cycle=reference_cycle, offset_cycles=offset, error_bound_cycles=error_bound,
                         tick_cycles=tick)
+            if combine_timer is not None:
+                # Allow the full GMM2 pipeline to finish before globally releasing sends.
+                info['combine_release_cycle'] = reference_cycle + 1000 * CYCLES_PER_US
+                combine_timer[VERSION_OFFSET - 1].fill_(info['combine_release_cycle'] - offset)
             _C._clock_align_sleep_until(reference_cycle - offset, self.release)
 
         yield info, before_launch

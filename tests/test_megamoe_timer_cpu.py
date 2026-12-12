@@ -51,6 +51,18 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_arrival_events_and_release_word(self):
+        raw = Raw()
+        self.assertGreaterEqual(timer.VERSION_OFFSET - 1, 2 * (
+            len(timer.FIXED_NAMES) + len(timer.DYNAMIC_NAMES) * timer.MAX_DYNAMIC_ITER))
+        raw.data[timer.VERSION_OFFSET - 1] = 87654321
+        raw.event(0, 'AIV_REDUCE_ISSUE', 1400, 2700)
+        raw.event(1, 'AIC_GMM2_ISSUE', 2800, 2850)
+        raw.event(2, 'AIC_GMM2_ISSUE', 2900, 2950)
+        probes = [(e[2], e[3]) for e in timer.decode(raw, rank=0) if e[4] >= 0]
+        self.assertEqual(probes, [('AIC', 'AIC_TOKEN_VISIBLE'), ('AIV0', 'AIV_TOKEN_CONFIRMED'),
+                                  ('AIV1', 'AIV_TOKEN_CONFIRMED')])
+
     def test_timer_off_measurement_requires_correct_mode_and_common_clock(self):
         import shutil
         from types import SimpleNamespace

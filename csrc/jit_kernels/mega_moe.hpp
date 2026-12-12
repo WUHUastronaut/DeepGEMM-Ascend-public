@@ -48,8 +48,19 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     DJ_HOST_ASSERT(requested == "urma" or requested == "mem");
     const bool use_urma = is_low_latency and requested == "urma";
     DJ_HOST_ASSERT(!is_low_latency or use_urma or !config.native_a4);
+    const char* probe = std::getenv("DG_BENCH_ARRIVAL");
+    const std::string_view mode = probe ? probe : "off";
+    DJ_HOST_ASSERT(mode == "off" or mode == "normal" or mode == "released");
+    const bool observe = mode != "off" and args.timer != nullptr;
+    if (observe)
+        DJ_HOST_ASSERT(is_low_latency and !config.native_a4 and args.rms_weight == nullptr and
+                       config.num_ranks == 64 and config.num_experts == 384 and config.num_topk == 6 and
+                       config.hidden == 5120 and args.num_tokens >= 32 and args.num_tokens <= 128 and
+                       config.num_shared_experts == 1 and config.pod_union_sync == mega_moe::layout::PodUnionSync::kOff);
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
     const auto code = std::format(R"(
+#define DG_ARRIVAL_PROBE {}
+#define DG_RELEASE_COMBINE {}
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
 #include <deep_gemm/mega_moe.hpp>
@@ -59,7 +70,7 @@ static void __instantiate() {{
 }}
 
 )",
-        config.native_a4 ? 1 : 0, use_urma ? 1 : 0,
+        observe ? 1 : 0, observe and mode == "released" ? 1 : 0, config.native_a4 ? 1 : 0, use_urma ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

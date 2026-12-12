@@ -65,7 +65,7 @@ WORK_TRACK = dict(zip(WORK_FAMILIES, (2, 3, 3, 4)))
 WORK_TRACK.update(AIV_COMBINE_URMA_SEND=4, AIV_COMBINE_CQE_WAIT=5)
 AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE',
              'AIV_BANK_RESET_ISSUE', 'AIV_MTE_SEND_ISSUE'}
-AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
+AIV_BOTH = {'AIV_TOKEN_CONFIRMED', 'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
 ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
 
 
@@ -145,6 +145,10 @@ def _decode(raw, rank):
             if not first <= start <= end <= last:
                 raise ValueError(f'rank {rank} lane {lane}: invalid {family}[{index}] range {start}, {end}')
             # Benchmark-only events in unused AIV0 slots, preserving the v11 buffer layout.
+            if protocol == 11 and lane_idx in (1, 2) and family == 'AIC_GMM2_ISSUE':
+                family = 'AIV_TOKEN_CONFIRMED'
+            elif protocol == 11 and lane_idx == 0 and family == 'AIV_REDUCE_ISSUE':
+                family = 'AIC_TOKEN_VISIBLE'
             if protocol == 11 and lane_idx == 1:
                 if family == 'AIC_SHARED_GMM1_ISSUE':
                     family = 'AIV_BANK_RESET_ISSUE'
