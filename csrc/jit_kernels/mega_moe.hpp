@@ -45,9 +45,12 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
+    const int prefix_reduce = deep_jit::get_env<int>("DG_PR19_PREFIX_REDUCE");
+    DJ_HOST_ASSERT(prefix_reduce == 0 or (prefix_reduce == 1 and is_low_latency and args.urma_channels != nullptr));
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DG_PR19_PREFIX_REDUCE {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -55,7 +58,7 @@ static void __instantiate() {{
 }}
 
 )",
-        args.urma_channels != nullptr ? 1 : 0,
+        args.urma_channels != nullptr ? 1 : 0, prefix_reduce,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

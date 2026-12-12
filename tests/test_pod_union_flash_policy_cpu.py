@@ -75,7 +75,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
         args = SimpleNamespace(
             num_processes=8, low_latency=True, combine_policy='auto', profile_timer=False, timer_dir=None,
             clock_align=False, skip_baseline=True, routing='uniform', rms_norm=False, rms_eps=None,
-            out_dtype='bf16', skip_correctness=True, skip_prof=False, samples_dir=None,
+            out_dtype='bf16', skip_correctness=True, skip_prof=False, pr19_reduce_ab=False, samples_dir=None,
             skip_baseline_timing=True, measure_timer=False,
             configs=[((5120, 2304), 384, 6, bs, 1, None, 10.0) for bs in (32, 64, 128, 256, 512, 1024)])
         scope['torch'].bf16 = object()

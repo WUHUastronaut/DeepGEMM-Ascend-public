@@ -19,7 +19,10 @@
 
 namespace deep_gemm::mega_moe {
 
-constexpr bool kUseSentinelCombine = true;
+#ifndef DG_PR19_PREFIX_REDUCE
+#define DG_PR19_PREFIX_REDUCE 0
+#endif
+constexpr bool kUseSentinelCombine = !DG_PR19_PREFIX_REDUCE;
 
 using layout::BLOCK_M;
 using layout::BLOCK_N;
@@ -1309,7 +1312,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                           ) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
-    const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
+    const uint64_t active_bank = kLowLatency ? (current_epoch & 1ull) : 0ull;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
 
@@ -2132,28 +2135,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
 #if DEEP_GEMM_COMBINE_URMA
     submit_urma(true);
+    if constexpr (!kSentinel)
+        retire_urma();
     wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
     const uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head - num_nop_wqes;
     asc_store_dev(urma_rows + core_idx, num_urma_rows);
-    // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
-    while (epi.phase != sched::BlockPhase::kDone and
-           asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms)
-        advance_epilogue(true);
-    if (epi.phase == sched::BlockPhase::kNone)
-        advance_epilogue(true);
-    // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, local pushes, WQEs) before combine_reduce reuses UB.
-    // Final URMA CQE retirement overlaps with combine_reduce via register-resident DrainState and completes before exit.
-    notify<PIPE_MTE3, PIPE_S>(kCommDone);
-    wait<PIPE_MTE3, PIPE_S>(kCommDone);
-    auto urma_drain = urma::DrainState::capture(jetty_state);
-    combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
-        while (epi.phase != sched::BlockPhase::kDone and
-               (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
-            advance_epilogue(true);
-        return epi.phase == sched::BlockPhase::kDone and urma_drain.poll_ready();
-    });
-    asc_sync_data_barrier(DSB_DDR);
-#else
     if constexpr (kSentinel) {
         // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
         while (epi.phase != sched::BlockPhase::kDone and
@@ -2161,32 +2147,54 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_epilogue(true);
         if (epi.phase == sched::BlockPhase::kNone)
             advance_epilogue(true);
-        // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, combine pushes) before combine_reduce reuses UB.
+        // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, local pushes, WQEs) before combine_reduce reuses UB.
+        // Final URMA CQE retirement overlaps with combine_reduce via register-resident DrainState and completes before exit.
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
-    } else if constexpr (kLowLatency) {
-        if constexpr (not kRMSNorm)
-            notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, false, rmsnorm_type>()>(kReduceEmpty);
-        asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
-        asc_sync_inter_wait(PIPE_MTE3, kCombinePushRetiredID);
-        for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
-            copy_ub_to_gm(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.template get_ptr<uint32_t>(buffer, rank_idx),
-                                                 (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
-                          ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-    }
-    combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
-        if constexpr (kSentinel) {
+        auto urma_drain = urma::DrainState::capture(jetty_state);
+        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
             while (epi.phase != sched::BlockPhase::kDone and
                    (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
                 advance_epilogue(true);
-        } else if (epi.phase != sched::BlockPhase::kDone) {
-            advance_epilogue(true);
-        }
-        return epi.phase == sched::BlockPhase::kDone;
-    });
-    if constexpr (kSentinel)
+            return epi.phase == sched::BlockPhase::kDone and urma_drain.poll_ready();
+        });
         asc_sync_data_barrier(DSB_DDR);
+    } else
 #endif
+    {
+        if constexpr (kSentinel) {
+            // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
+            while (epi.phase != sched::BlockPhase::kDone and
+                   asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms)
+                advance_epilogue(true);
+            if (epi.phase == sched::BlockPhase::kNone)
+                advance_epilogue(true);
+            // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, combine pushes) before combine_reduce reuses UB.
+            notify<PIPE_MTE3, PIPE_S>(kCommDone);
+            wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        } else if constexpr (kLowLatency) {
+            if constexpr (not kRMSNorm)
+                notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, false, rmsnorm_type>()>(kReduceEmpty);
+            asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
+            asc_sync_inter_wait(PIPE_MTE3, kCombinePushRetiredID);
+            for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
+                copy_ub_to_gm(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.template get_ptr<uint32_t>(buffer, rank_idx),
+                                                     (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
+                              ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+        }
+        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
+            if constexpr (kSentinel) {
+                while (epi.phase != sched::BlockPhase::kDone and
+                       (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
+                    advance_epilogue(true);
+            } else if (epi.phase != sched::BlockPhase::kDone) {
+                advance_epilogue(true);
+            }
+            return epi.phase == sched::BlockPhase::kDone;
+        });
+        if constexpr (kSentinel)
+            asc_sync_data_barrier(DSB_DDR);
+    }
 }
 
 // kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload
@@ -2261,8 +2269,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // Both AIVs own round-robin tokens and reduce as their producers finish
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
-    const uint64_t current_epoch = kSentinel ? (asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) : 0ull;
-    const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
+    const uint64_t current_epoch = kLowLatency ? (asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) : 0ull;
+    const uint64_t active_bank = kLowLatency ? (current_epoch & 1ull) : 0ull;
     const uint32_t prev_tokens = kSentinel ? static_cast<uint32_t>(asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->prev_tokens)) : 0u;
     const uint32_t num_reduce_tokens = num_tokens > aiv_idx ? ceil_div(num_tokens - aiv_idx, kNumAIVs) : 0;
     CombineReduceState<kWorkspace> reduce{.token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens};

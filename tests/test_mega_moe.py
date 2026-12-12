@@ -1,4 +1,7 @@
 import argparse
+import csv
+from statistics import median
+from time import perf_counter_ns
 from functools import partial
 import importlib.util
 import json
@@ -368,6 +371,79 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
             f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}')
 
 
+def compare_final_reduce(case, case_dir, rank, case_idx, reset_view, backend):
+    group = case.buffer.group
+    policies = [('sentinel', '0'), ('prefix', '1')]
+    # Alternate measurement order across cases. Both runs reuse the very same tensors.
+    if case_idx % 2 == 0:
+        policies.reverse()
+    def select(flag):
+        # The prefix path can leave data where the sentinel path expects an empty bank.
+        # Recreate the view outside timing, and synchronize peers before either writes.
+        torch.npu.synchronize()
+        dist.barrier(group=group)
+        reset_view()
+        torch.npu.synchronize()
+        dist.barrier(group=group)
+        os.environ['DG_PR19_PREFIX_REDUCE'] = flag
+
+    outputs = []
+    for _, flag in policies:
+        select(flag)
+        outputs.append(case.run_fused(low_latency=True, out=torch.full_like(case.y, float('nan'))))
+    valid = torch.isfinite(outputs[0]).all() & (outputs[0].view(torch.int16) == outputs[1].view(torch.int16)).all()
+    valid = valid.to(torch.int32)
+    dist.all_reduce(valid, op=dist.ReduceOp.MIN, group=group)
+    assert valid.item(), 'final reduce policies produced different or non-finite output'
+
+    p50 = {}
+    call_p50 = {}
+    for policy, flag in policies:
+        select(flag)
+        sample = case_dir / policy / f'rank{rank:04d}_msprof.csv'
+        # Exclude the benchmark's scheduled release delay from synchronized API timing.
+        clock_align = case.clock_align
+        case.clock_align = None
+        try:
+            call_us = []
+            for iteration in range(40):
+                dist.barrier(group=group)
+                torch.npu.synchronize()
+                start = perf_counter_ns()
+                case.run_fused(low_latency=True)
+                torch.npu.synchronize()
+                if iteration >= 10:
+                    call_us.append((perf_counter_ns() - start) / 1000)
+            sample.parent.mkdir(parents=True, exist_ok=True)
+            with sample.with_name(f'rank{rank:04d}_call.csv').open('w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(('iteration', 'duration_us'))
+                writer.writerows(enumerate(call_us, 1))
+            rank_max = torch.tensor(call_us, dtype=torch.float32, device=case.y.device)
+            dist.all_reduce(rank_max, op=dist.ReduceOp.MAX, group=group)
+            call_p50[policy] = median(rank_max.cpu().tolist())
+        finally:
+            case.clock_align = clock_align
+        bench_msprof(partial(case.run_fused, low_latency=True), kernel_names='mega_moe_impl',
+                     backend='fast', num_warmups=10, num_tests=30,
+                     barrier_comm_profiling=True, sample_csv=sample)
+        with sample.open() as f:
+            durations = [float(row['duration_us']) for row in csv.DictReader(f)]
+        assert len(durations) == 30
+        slowest = torch.tensor(durations, dtype=torch.float32, device=case.y.device)
+        dist.all_reduce(slowest, op=dist.ReduceOp.MAX, group=group)
+        p50[policy] = median(slowest.cpu().tolist())
+    if rank == 0:
+        result = dict(tokens_per_rank=case.y.size(0), ranks=group.size(), samples=30,
+                      output_bitwise_equal=True, p50_us=p50,
+                      backend=backend, sentinel_speedup=p50['prefix'] / p50['sentinel'])
+        if call_p50:
+            result['call_p50_us'] = call_p50
+            result['call_speedup'] = call_p50['prefix'] / call_p50['sentinel']
+        (case_dir / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
+        print(json.dumps(result), flush=True)
+
+
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
 
@@ -434,6 +510,10 @@ def test(local_rank, args):
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config)
                     case.run_fused(low_latency=args.low_latency)
+                    if args.pr19_reduce_ab:
+                        os.environ['DG_PR19_PREFIX_REDUCE'] = '1'
+                        case.run_fused(low_latency=True)
+                        os.environ['DG_PR19_PREFIX_REDUCE'] = '0'
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
                         case.run_fused(low_latency=args.low_latency, timer=timer)
@@ -461,6 +541,12 @@ def test(local_rank, args):
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
                     check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
+                if args.pr19_reduce_ab:
+                    assert num_ranks == 64 and case.combine_urma
+                    compare_final_reduce(case, args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}',
+                                         rank, case_idx, partial(prepare, case_config), policies[case_config].backend)
+                    os.environ['DG_PR19_PREFIX_REDUCE'] = '0'
+                    continue
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
@@ -546,6 +632,7 @@ if __name__ == '__main__':
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
+    parser.add_argument('--pr19-reduce-ab', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 10 轮预热、30 轮融合 task PMU 耗时，支持 timer 开关，默认关闭')
@@ -563,6 +650,10 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.pr19_reduce_ab:
+        if args.low_latency != '1' or args.samples_dir is None or args.combine_policy != 'auto':
+            parser.error('--pr19-reduce-ab requires --low-latency 1, --combine-policy auto and --samples-dir')
+        os.environ['DG_PR19_PREFIX_REDUCE'] = '0'
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     if args.profile_timer and args.skip_prof:
