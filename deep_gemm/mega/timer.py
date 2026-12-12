@@ -5,6 +5,7 @@ from array import array
 from bisect import bisect_right
 import csv
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -269,6 +270,43 @@ def _track(lane, family):
     return WORK_TRACK.get(_REPLACEMENTS.get(family, family))
 
 
+def decode_token_timeline(raw, events, rank, alignment):
+    """Decode the BS128/top6 diagnostic for one aligned launch."""
+    origin = alignment.get('combine_release_cycle', alignment['reference_cycle'])
+
+    def read(lane, field):
+        family = 0 if lane % 3 == 0 else 2
+        value = int(raw[N_TIMING_COUNT_END + lane * TAGS_PER_CORE + family * MAX_TAGGED_ITER + field])
+        return (value + alignment['offset_cycles'] - origin) / CYCLES_PER_US if value else None
+
+    tokens, sends, probes = {}, {}, {}
+    for lane in range(N_CORE_COUNT):
+        core, sub = divmod(lane, 3)
+        if sub == 0:
+            if rank == 0 and core < 12:
+                probes[core] = [read(lane, field) for field in range(4)]
+            continue
+        for group in range(2):
+            token = group * 64 + core * 2 + sub - 1
+            marks = [read(lane, 8 * group + field) for field in range(6)]
+            if any(x is None for x in marks[:5]) or marks[:4] != sorted(marks[:4]) or marks[4] > marks[0]:
+                raise ValueError(f'incomplete reduce timeline for rank {rank} token {token}: {marks}')
+            tokens[token] = marks
+        for route in range(12):
+            selected, issued = read(lane, 32 + route), read(lane, 64 + route)
+            if selected is not None or issued is not None:
+                if route in sends or selected is None or issued is None or selected > issued:
+                    raise ValueError(f'invalid sender marks for {rank=} {route=}')
+                sends[route] = [selected, issued]
+    first = min(tokens, key=lambda token: tokens[token][3])
+    backend = 'urma' if any(e[3] == 'AIV_COMBINE_URMA_SEND' for e in events) else 'mem'
+    if backend == 'mem' and not any(e[3] == 'AIV_MTE_SEND_ISSUE' for e in events):
+        raise ValueError(f'missing backend evidence for rank {rank}')
+    return dict(rank=rank, backend=backend, origin=origin, error_us=alignment['error_bound_cycles']/CYCLES_PER_US,
+                first=first, first_marks=tokens[first], sampled={k: tokens[k] for k in (0, 127)},
+                probes=probes, sends=sends)
+
+
 def export_trace(raw, directory, rank=0, clock_alignment=None):
     """Write a lossless cycle CSV and compact Chrome/Perfetto JSON for one rank."""
     protocol, events = _decode(raw, rank)
@@ -339,6 +377,9 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                        index='sequence within this lane and event family, not a global tile ID'),
                   out, separators=(',', ':'))
         out.write('}\n')
+    if os.environ.get('DG_BENCH_TOKEN_TIMELINE') == '1' and '_bs128_' in directory.name:
+        timeline = decode_token_timeline(raw, events, rank, clock_alignment)
+        (directory / f'rank{rank:04d}_timeline.json').write_text(json.dumps(timeline))
     return len(events)
 
 

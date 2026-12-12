@@ -402,7 +402,18 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 ++ ring_count;
                 in_ring_mask |= 1u << idx;
 
+#if DG_ARRIVAL_PROBE
+                const uint32_t observation = (item.tok / kNumAIVs) * 8;
+                if (num_tokens == 128) {
+                    if (!item.attempted) timer.arrival_mark(observation + 4);
+                    item.attempted = true;
+                    timer.arrival_mark(observation);
+                }
+#endif
                 wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
+#if DG_ARRIVAL_PROBE
+                if (num_tokens == 128) timer.arrival_mark(observation + 1);
+#endif
                 const auto ub_inputs = ub_reduce_inputs[s].ptr();
                 const uint32_t routed_valid = item.valid & kRoutedMask;
                 const uint32_t num_routed = static_cast<uint32_t>(asc_popc(routed_valid));
@@ -433,6 +444,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
                     notify<PIPE_MTE2, PIPE_V>(kReduceFull, s);
                     wait<PIPE_MTE2, PIPE_V>(kReduceFull, s);
+#if DG_ARRIVAL_PROBE
+                    if (num_tokens == 128) timer.arrival_mark(observation + 2);
+#endif
                     vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
                         ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s);
                     notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
@@ -494,6 +508,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 if (sentinel_status[s] != layout::kCombineSentinelBF16) {
 #if DG_ARRIVAL_PROBE
                     TimerScope<kTimer> confirmed(timer, AIC_GMM2_ISSUE);
+                    if (num_tokens == 128) timer.arrival_mark(8 * (item.tok / kNumAIVs) + 3);
 #endif
                     const auto ub_inputs = ub_reduce_inputs[s].ptr();
                     __ubuf__ rmsnorm_type* ub_output;
@@ -510,6 +525,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     if (++ pending.streak >= kPreloadStages)
                         pending.speculative = true;
                 } else {
+#if DG_ARRIVAL_PROBE
+                    if (num_tokens == 128) timer.arrival_mark(8 * (item.tok / kNumAIVs) + 5);
+#endif
                     // Mid-row tearing or not-yet-arrived speculative slot: return credit and fall back to tail probe.
                     notify<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
                     item.tail_pending = item.valid & kRoutedMask;
@@ -741,7 +759,12 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
 
     if constexpr (kSentinel) {
         struct {
-            struct { uint32_t tok = ~0u, valid = 0, tail_pending = 0; } items[kPreloadStages ? kCombinePendingWindow : 1]{};
+            struct {
+                uint32_t tok = ~0u, valid = 0, tail_pending = 0;
+#if DG_ARRIVAL_PROBE
+                bool attempted = false;
+#endif
+            } items[kPreloadStages ? kCombinePendingWindow : 1]{};
             uint32_t count = 0, cursor = 0;
             uint32_t meta_loaded = 0, meta_pos = 0;
             bool meta_waiting = false;
@@ -1168,6 +1191,14 @@ __aicore__ inline void aiv0_linear1_epilogue(__gm__ uint8_t* buffer, uint32_t nu
 #endif
 }
 
+#if DG_ARRIVAL_PROBE
+__aicore__ inline uint32_t sampled_combine_row(uint32_t dst_rank, uint32_t row, uint32_t pitch) {
+    const uint32_t token = row % pitch;
+    if (dst_rank != 0 || pitch != 128 || (token != 0 && token != 127)) return 32;
+    return (token == 127 ? 6u : 0u) + row / pitch;
+}
+#endif
+
 #if !DEEP_GEMM_COMBINE_URMA
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type>
 __aicore__ constexpr uint32_t aiv0_combine_overlap_end_addr() {
@@ -1197,6 +1228,7 @@ __aicore__ constexpr comm::CombineMteAiv0Layout get_aiv0_combine_layout() {
         kConfig.num_ranks * sizeof(int64_t), kOverlapEnd, kTryOverlap,
         kNumPushStagesWithEarlyReduce, kNumPushStages);
 }
+
 
 // AIV0: dedicated MTE Combine push helper for the 64-AIV small/medium-BS sentinel path.
 // Starts immediately after aiv0_weight_pipeline finishes feeding routed L1B weights, doubling MTE3 core concurrency.
@@ -1306,6 +1338,10 @@ __aicore__ inline void aiv0_combine_push(__gm__ uint8_t* buffer, uint32_t num_to
                     const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
                     const auto src = src_block + m_idx_in_block * kConfig.hidden;
                     const uint32_t dst_rank_idx = combine_metadata >> 24;
+#if DG_ARRIVAL_PROBE
+                    const auto sample = sampled_combine_row(dst_rank_idx, combine_m_idx, kConfig.num_max_tokens_per_rank);
+                    if (sample < 12) timer.arrival_mark(32 + sample);
+#endif
 
                     asc_lock(PIPE_MTE2, s);
                     copy_gm_to_ub(ub_aiv0_push[s], src,
@@ -1320,6 +1356,9 @@ __aicore__ inline void aiv0_combine_push(__gm__ uint8_t* buffer, uint32_t num_to
                     copy_ub_to_gm(dst, ub_aiv0_push[s].ptr(), 1, kConfig.hidden,
                                   kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                     asc_unlock(PIPE_MTE3, s);
+#if DG_ARRIVAL_PROBE
+                    if (sample < 12) timer.arrival_mark(64 + sample);
+#endif
                 }
             }
         }
@@ -1690,23 +1729,32 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         }
     }
 #if DG_ARRIVAL_PROBE
-    // Observe complete payloads for token 0 and the last token from otherwise idle AICs.
-    // Both transports use identical readers. Each 512-byte sector has its own sentinel.
-    if (core_idx < 2) {
-        const uint32_t tok = core_idx == 0 ? 0 : num_tokens - 1;
+    if (rank_idx == 0 && num_tokens == 128 && core_idx < 2 * kConfig.num_topk) {
+        const uint32_t tok = core_idx < kConfig.num_topk ? 0 : num_tokens - 1;
+        const uint32_t slot = core_idx % kConfig.num_topk;
         const uint64_t bank = (asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
         const auto input = kWorkspace.combine_input.get_ptr(buffer, bank * kWorkspace.combine_bank_elems);
+        const auto words = reinterpret_cast<__gm__ uint64_t*>(input + kConfig.get_combine_m_idx(slot, tok) * kConfig.hidden);
         constexpr uint32_t sector_words = 512 / sizeof(uint64_t);
 #if DG_RELEASE_COMBINE
-        const auto release = timer.release_cycle();
-        while (static_cast<int64_t>(asc_get_system_cycle()) < release) comm::backoff(32u);
+        while (static_cast<int64_t>(asc_get_system_cycle()) < timer.release_cycle()) comm::backoff(32u);
 #endif
-        TimerScope<kTimer> visible(timer, AIV_REDUCE_ISSUE);
-        for (uint32_t slot = 0; slot < kConfig.num_topk; ++slot) {
-            const auto words = reinterpret_cast<__gm__ uint64_t*>(input + kConfig.get_combine_m_idx(slot, tok) * kConfig.hidden);
-            for (uint32_t end = sector_words; end <= kConfig.hidden * sizeof(bfloat16_t) / sizeof(uint64_t); end += sector_words)
-                comm::wait_until([&]() __aicore__ { return asc_ldcg(words + end - 1) != layout::kCombineSentinelU64; },
+        timer.arrival_mark(0);
+        const auto meta = kWorkspace.token_dst_metadata.get_ptr(buffer, tok * kConfig.num_topk + slot);
+        if (asc_load_dev(meta) != ~uint32_t{0}) {
+            int64_t last_not_ready = 0;
+            for (uint32_t end = sector_words; end <= kConfig.hidden * sizeof(bfloat16_t) / sizeof(uint64_t); end += sector_words) {
+                comm::wait_until([&]() __aicore__ {
+                    const auto before_load = asc_get_system_cycle();
+                    const bool ready = asc_load_dev(words + end - 1) != layout::kCombineSentinelU64;
+                    if (!ready) last_not_ready = before_load;
+                    return ready;
+                },
                                  [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                if (end == sector_words) timer.arrival_mark(1);
+            }
+            timer.arrival_mark(2);
+            if (last_not_ready) timer.arrival_store(3, last_not_ready);
         }
     }
 #endif
@@ -1897,6 +1945,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         timer.finish(AIV_COMBINE_CQE_WAIT, trace);
         jetty_state->start_head = jetty_state->head;
     };
+#if DG_ARRIVAL_PROBE
+    uint32_t sampled_wqes = 0;
+#endif
     const auto submit_urma = [&](bool signal = false) __aicore__ {
         if (jetty.num_written_wqes == 0 and (not signal or not has_unsignaled))
             return;
@@ -1925,6 +1976,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
         jetty.commit();
+#if DG_ARRIVAL_PROBE
+        for (uint32_t m = sampled_wqes; m; m &= m - 1) {
+            const auto bit = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(m)));
+            timer.arrival_mark(64 + bit);
+        }
+        sampled_wqes = 0;
+#endif
         timer.finish(AIV_COMBINE_URMA_SEND, send_trace);
     };
 #endif
@@ -2472,6 +2530,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
             const uint32_t dst_rank_idx = combine_metadata >> 24;
+#if DG_ARRIVAL_PROBE
+            const auto sample = sampled_combine_row(dst_rank_idx, combine_m_idx, kConfig.num_max_tokens_per_rank);
+            if (sample < 12) timer.arrival_mark(32 + sample);
+#endif
 #if DEEP_GEMM_COMBINE_URMA
             if (jetty.has_peer(dst_rank_idx)) {
                 if (jetty.num_written_wqes == 0) {
@@ -2488,6 +2550,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     (active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden) * sizeof(bfloat16_t);
                 jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
                                                   kConfig.hidden * sizeof(bfloat16_t));
+#if DG_ARRIVAL_PROBE
+                if (sample < 12) sampled_wqes |= 1u << sample;
+#endif
                 if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
                     submit_urma(false);
                 continue;
@@ -2512,6 +2577,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
                           kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             asc_unlock(PIPE_MTE3, stage_idx);
+#if DG_ARRIVAL_PROBE
+            if (sample < 12) timer.arrival_mark(64 + sample);
+#endif
         }
 
         if (push.m_idx_in_block >= push.valid_m) {
@@ -2717,6 +2785,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
                     const auto src = src_block + m_idx_in_block * kConfig.hidden;
                     const uint32_t dst_rank_idx = combine_metadata >> 24;
+#if DG_ARRIVAL_PROBE
+                    const auto sample = sampled_combine_row(dst_rank_idx, combine_m_idx, kConfig.num_max_tokens_per_rank);
+                    if (sample < 12) timer.arrival_mark(32 + sample);
+#endif
 
                     asc_lock(PIPE_MTE2, stage_idx);
                     copy_gm_to_ub(ub_push_token[stage_idx], src,
@@ -2731,6 +2803,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
                                   kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                     asc_unlock(PIPE_MTE3, stage_idx);
+#if DG_ARRIVAL_PROBE
+                    if (sample < 12) timer.arrival_mark(64 + sample);
+#endif
                 }
                 if constexpr (kTimer)
                     timer.complete(AIV_COMBINE_BLOCK, combine_start, blk, owned_rows);

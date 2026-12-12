@@ -26,6 +26,14 @@ public:
         return asc_load_dev(data_ + VERSION_OFFSET - 1);
     }
 #endif
+    // BS128 diagnostic uses an otherwise unused tag family on each lane.
+    __aicore__ void arrival_store(uint32_t field, int64_t cycle) {
+        if (data_ == nullptr || field >= MAX_TAGGED_ITER) return;
+        const uint32_t family = lane_ % 3 == 0 ? 0 : 2;
+        asc_store_dev(data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + family * MAX_TAGGED_ITER + field,
+                      cycle);
+    }
+    __aicore__ void arrival_mark(uint32_t field) { arrival_store(field, asc_get_system_cycle()); }
     __aicore__ void start(FixedTiming type) {
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
             write(type, false);
@@ -96,6 +104,8 @@ template <>
 class PipelineTimer<false> {
 public:
     __aicore__ PipelineTimer(__gm__ int64_t*, uint32_t) {}
+    __aicore__ void arrival_store(uint32_t, int64_t) {}
+    __aicore__ void arrival_mark(uint32_t) {}
     __aicore__ void start(FixedTiming) {}
     __aicore__ void end(FixedTiming) {}
     __aicore__ uint32_t begin(DynamicTimingType) { return 0; }
