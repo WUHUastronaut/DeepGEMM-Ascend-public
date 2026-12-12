@@ -765,6 +765,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             const uint32_t reset_tok_begin = min(core_idx * reset_chunk, reset_tokens);
             const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, reset_tokens);
             if (reset_tok_begin < reset_tok_end) {
+                // Benchmark trace: this slot is unused on the AIV0 lane.
+                TimerScope<kTimer> reset_trace(timer, AIC_SHARED_GMM1_ISSUE);
                 static_assert(kSentinelStatusBytes >= sizeof(vector_uint32_t) and
                               kSentinelStatusBytes % kDataBlockBytes == 0 and
                               kSentinelHeaderBytes >= kSentinelStatusBytes + sizeof(vector_uint32_t));

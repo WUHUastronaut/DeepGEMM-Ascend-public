@@ -2,6 +2,8 @@
 
 #include <torch/types.h>
 #include <functional>
+#include <cstdlib>
+#include <string_view>
 
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/mega_moe_timer.hpp>
@@ -41,6 +43,11 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     DJ_HOST_ASSERT(!is_low_latency or (mega_moe::layout::supports_combine_urma(config.num_ranks) and
                                       args.urma_channels != nullptr and args.urma_rows != nullptr),
                    "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");
+    const char* backend = std::getenv("DG_BENCH_LL_BACKEND");
+    const std::string_view requested = backend ? backend : "urma";
+    DJ_HOST_ASSERT(requested == "urma" or requested == "mem");
+    const bool use_urma = is_low_latency and requested == "urma";
+    DJ_HOST_ASSERT(!is_low_latency or use_urma or !config.native_a4);
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
@@ -52,7 +59,7 @@ static void __instantiate() {{
 }}
 
 )",
-        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0,
+        config.native_a4 ? 1 : 0, use_urma ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
@@ -73,7 +80,7 @@ static void __instantiate() {{
     if (args.before_launch)
         args.before_launch();
     const auto stream = get_current_npu_stream();
-    if (is_low_latency) {
+    if (use_urma) {
         jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                     args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
                     args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, args.urma_channels, args.urma_rows);
