@@ -1226,6 +1226,11 @@ __aicore__ inline void aiv0_combine_push(__gm__ uint8_t* buffer, uint32_t num_to
     uint32_t next_block = 0;
 
     while (next_block < num_routed_m_blocks) {
+        // Expert row counts are available before GMM2 publishes its payload.
+        // A lane with no row in the final block can start its reset and reduce.
+        if (next_block + 1 == num_routed_m_blocks and
+            comm::combine_mte_64aiv_first_row(core_idx, 0u, next_block) >= expert.advance_to(buffer, next_block))
+            break;
         uint32_t wait_backoff = 32u;
         comm::wait_until([&]() __aicore__ {
             if (comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
