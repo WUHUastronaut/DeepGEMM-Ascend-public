@@ -2273,15 +2273,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             (not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
             push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
                 buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks);
-        // Submit remote WQEs immediately if the next block is not ready yet so doorbell fires
-        // before advance_epilogue can stall on kLinear2Full or local self-rank MTE3 copies.
-        if (not is_window_end and jetty.num_written_wqes >= overlap_rows and
-            push.pool_block_idx < push_limit and
-            not comm::is_block_ready<kWorkspace>(
-                buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
-                kConfig.get_num_linear2_n_blocks())) {
-            submit_urma(false);
-        }
+        // Benchmark control: let the next scheduler visit flush a partial batch.
+        (void)push_limit;
 
         for (uint32_t m = local_row_mask; m != 0; m &= m - 1u) {
             const uint32_t row_ord = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(m)));
