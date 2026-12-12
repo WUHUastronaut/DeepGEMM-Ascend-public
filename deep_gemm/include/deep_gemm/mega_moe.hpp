@@ -768,6 +768,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             const uint32_t reset_tok_begin = min(core_idx * reset_chunk, reset_tokens);
             const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, reset_tokens);
             if (reset_tok_begin < reset_tok_end) {
+                // Benchmark trace: this slot is unused on the AIV0 lane.
+                TimerScope<kTimer> reset_trace(timer, AIC_SHARED_GMM1_ISSUE);
                 static_assert(kSentinelStatusBytes >= sizeof(vector_uint32_t) and
                               kSentinelStatusBytes % kDataBlockBytes == 0 and
                               kSentinelHeaderBytes >= kSentinelStatusBytes + sizeof(vector_uint32_t));
@@ -1179,7 +1181,7 @@ __aicore__ constexpr comm::CombineMteAiv0Layout get_aiv0_combine_layout() {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
     constexpr uint32_t kOverlapEnd = aiv0_combine_overlap_end_addr<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type>();
-    constexpr bool kTryOverlap = kSentinel and not kRMSNorm and not kTimer and kOverlapEnd < UBSizeBytes and
+    constexpr bool kTryOverlap = kSentinel and not kRMSNorm and kOverlapEnd < UBSizeBytes and
         final_reduce_stages<kWorkspace, true, rmsnorm_type, kOverlapEnd>() >= 2;
     return comm::combine_mte_aiv0_layout(
         UBSizeBytes, kConfig.hidden * sizeof(bfloat16_t), BLOCK_M * sizeof(uint32_t),
@@ -1269,9 +1271,8 @@ __aicore__ inline void aiv0_combine_push(__gm__ uint8_t* buffer, uint32_t num_to
                 if (owned_rows == 0)
                     continue;
 
-                int64_t combine_start = 0;
-                if constexpr (kTimer)
-                    combine_start = asc_get_system_cycle();
+                // Record command issue on each participating AIV0 without draining MTE3.
+                TimerScope<kTimer> trace(timer, AIC_SHARED_GMM2_ISSUE);
                 const auto src_block = routed_output + kConfig.get_ring_m_idx(blk) * kConfig.hidden;
                 const uint32_t perm_stride = comm::combine_mte_perm_stride(owned_rows);
                 uint32_t perm_idx = comm::combine_mte_perm_start(rank_idx, blk, owned_rows);
@@ -1301,11 +1302,6 @@ __aicore__ inline void aiv0_combine_push(__gm__ uint8_t* buffer, uint32_t num_to
                     copy_ub_to_gm(dst, ub_aiv0_push[s].ptr(), 1, kConfig.hidden,
                                   kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                     asc_unlock(PIPE_MTE3, s);
-                }
-                if constexpr (kTimer) {
-                    notify<PIPE_MTE3, PIPE_S>(kCommDone);
-                    wait<PIPE_MTE3, PIPE_S>(kCommDone);
-                    timer.complete(AIV_COMBINE_BLOCK, combine_start, blk, owned_rows, 0, 0, 0, false);
                 }
             }
         }
@@ -2688,10 +2684,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                   kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                     asc_unlock(PIPE_MTE3, stage_idx);
                 }
-                if constexpr (kTimer) {
-                    wait_for_stores();
-                    timer.complete(AIV_COMBINE_BLOCK, combine_start, blk, owned_rows, 0, 0, 0, false);
-                }
+                if constexpr (kTimer)
+                    timer.complete(AIV_COMBINE_BLOCK, combine_start, blk, owned_rows);
             }
             push.pool_block_idx = batch_begin + batch_count;
         }
@@ -2703,7 +2697,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr auto kOverlapBuf = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type, true>(kOverlapBaseAddr, kOverlapEndAddr);
     constexpr uint32_t kOverlapStages = (not kSentinel or kRMSNorm or kConfig.num_topk + (kConfig.num_shared_experts > 0) >= 32 or
         kOverlapBuf.shape_n < kConfig.hidden) ? 0u : final_reduce_stages<kWorkspace, true, rmsnorm_type, kOverlapEndAddr>();
-    constexpr bool kCanOverlapMteReduce = kSentinel and not kTimer and not kConfig.pod_union_phases and
+    constexpr bool kCanOverlapMteReduce = kSentinel and not kConfig.pod_union_phases and
         not kConfig.pod_union_fixed_m and kOverlapStages >= 2;
     [[maybe_unused]] const uint32_t num_shared_l1_local_tasks =
         num_shared_m_blocks * (kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains);
