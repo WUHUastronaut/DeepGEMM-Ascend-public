@@ -172,6 +172,76 @@ static void test_pull_stages_budget() {
     assert(combine_urma_pull_stages(true, 3u, 4u, UBSizeBytes - 1024u, 5280u, UBSizeBytes) == 3u);
 }
 
+static void test_sentinel_chunk_probe_target() {
+    constexpr uint32_t kRowBytes = 5120u * 2u;  // 10240B BF16 row
+    constexpr uint32_t kChunkBytes = 512u;      // 20 chunks per row
+    constexpr uint32_t kRowU64s = kRowBytes / sizeof(uint64_t);
+    constexpr uint32_t kChunkU64s = kChunkBytes / sizeof(uint64_t);
+    constexpr uint64_t kSentinel = ~uint64_t{0};
+
+    // 6 full routes, all valid.
+    std::vector<uint64_t> ub(6 * kRowU64s, 0x123456789abcdef0ull);
+    auto set_chunk_sentinel = [&](uint32_t packed_row, uint32_t chunk, uint64_t val) {
+        ub[packed_row * kRowU64s + (chunk + 1) * kChunkU64s - 1] = val;
+    };
+
+    // 1. No sentinel anywhere -> fallback to tail offset + full valid mask.
+    {
+        const auto t = combine_sentinel_find_probe_target(ub.data(), 0x3fu, kRowBytes, kChunkBytes, kDataBlockBytes, kSentinel);
+        assert(t.probe_offset == kRowBytes - kDataBlockBytes);
+        assert(t.pending_mask == 0x3fu);
+    }
+
+    // 2. Speculative miss where tail (chunk 19) is missing on routes 1 and 4 -> targets tail and only routes {1, 4}.
+    set_chunk_sentinel(1, 19, kSentinel);
+    set_chunk_sentinel(4, 19, kSentinel);
+    set_chunk_sentinel(2, 5, kSentinel);
+    {
+        const auto t = combine_sentinel_find_probe_target(ub.data(), 0x3fu, kRowBytes, kChunkBytes, kDataBlockBytes, kSentinel);
+        assert(t.probe_offset == 19u * kChunkBytes + kChunkBytes - kDataBlockBytes);
+        assert(t.pending_mask == ((1u << 1) | (1u << 4)));
+    }
+
+    // 3. Mid-row tearing: all tails arrived, but route 2 chunk 5 and route 5 chunk 12 are missing.
+    set_chunk_sentinel(1, 19, 0);
+    set_chunk_sentinel(4, 19, 0);
+    set_chunk_sentinel(5, 12, kSentinel);
+    {
+        const auto t = combine_sentinel_find_probe_target(ub.data(), 0x3fu, kRowBytes, kChunkBytes, kDataBlockBytes, kSentinel);
+        assert(t.probe_offset == 12u * kChunkBytes + kChunkBytes - kDataBlockBytes);
+        assert(t.pending_mask == (1u << 5));
+    }
+    // Once chunk 12 arrives, next scan targets chunk 5 on route 2.
+    set_chunk_sentinel(5, 12, 0);
+    {
+        const auto t = combine_sentinel_find_probe_target(ub.data(), 0x3fu, kRowBytes, kChunkBytes, kDataBlockBytes, kSentinel);
+        assert(t.probe_offset == 5u * kChunkBytes + kChunkBytes - kDataBlockBytes);
+        assert(t.pending_mask == (1u << 2));
+    }
+
+    // 4. Sparse routed_valid (routes 1, 3, 5 packed into rows 0, 1, 2): missing chunk 0 on packed row 1 -> route 3.
+    std::fill(ub.begin(), ub.end(), 0ull);
+    set_chunk_sentinel(1, 0, kSentinel);
+    {
+        const uint32_t sparse_valid = (1u << 1) | (1u << 3) | (1u << 5);
+        const auto t = combine_sentinel_find_probe_target(ub.data(), sparse_valid, kRowBytes, kChunkBytes, kDataBlockBytes, kSentinel);
+        assert(t.probe_offset == kChunkBytes - kDataBlockBytes);
+        assert(t.pending_mask == (1u << 3));
+    }
+}
+
+static void test_defer_final_cqe_gate() {
+    assert(!combine_urma_defer_final_cqe(0u, true, true, true, 64u, 32u, 6u, 8u));
+    assert(combine_urma_defer_final_cqe(64u, true, true, true, 64u, 32u, 6u, 8u));
+    assert(combine_urma_defer_final_cqe(64u, true, true, true, 64u, 64u, 6u, 8u));
+    assert(!combine_urma_defer_final_cqe(64u, true, true, true, 64u, 128u, 6u, 8u));
+    assert(!combine_urma_defer_final_cqe(128u, true, true, true, 64u, 128u, 9u, 8u));
+    assert(!combine_urma_defer_final_cqe(64u, false, true, true, 64u, 32u, 6u, 8u));
+    assert(!combine_urma_defer_final_cqe(64u, true, false, true, 64u, 32u, 6u, 8u));
+    assert(!combine_urma_defer_final_cqe(64u, true, true, false, 64u, 32u, 6u, 8u));
+    assert(!combine_urma_defer_final_cqe(64u, true, true, true, 1u, 32u, 6u, 8u));
+}
+
 int main() {
     test_perm_bijection_and_stagger();
     test_owned_rows_and_local_remote_partition();
@@ -179,5 +249,7 @@ int main() {
     test_dispatch_stagger_preserves_urma_lane_balance();
     test_ub_meta_cache_and_reduce_heuristics();
     test_pull_stages_budget();
+    test_sentinel_chunk_probe_target();
+    test_defer_final_cqe_gate();
     return 0;
 }

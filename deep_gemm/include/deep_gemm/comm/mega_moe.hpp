@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef DEEP_GEMM_META_UB_STAGE
+#define DEEP_GEMM_META_UB_STAGE 1
+#endif
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -150,9 +154,20 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
+    static_assert(kNumExpertsPerRank >= 1);
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
     // Cover destination ranks and one expert per sending thread group, within the core budget.
-    const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
+    constexpr uint32_t kExpertCoreCount = simt::ceil_div(kConfig.num_experts, kNumCountsPerSector);
+    constexpr uint32_t kNeededMetadataCores = kConfig.num_ranks > kExpertCoreCount ? kConfig.num_ranks : kExpertCoreCount;
+    constexpr uint32_t kNumMetadataCores = kNeededMetadataCores < kNumAICores ? kNeededMetadataCores : kNumAICores;
+    constexpr uint32_t kMaxExpertsPerCore = simt::ceil_div(kConfig.num_experts, kNumMetadataCores);
+    constexpr uint32_t kUbStageBudgetBytes = 128 * 1024;
+    constexpr uint32_t kUbStageRawSlots = (kLowLatency and DEEP_GEMM_META_UB_STAGE)
+        ? (kUbStageBudgetBytes / (kMaxExpertsPerCore * static_cast<uint32_t>(sizeof(uint32_t)))) : 0u;
+    constexpr uint32_t kUbStageSlotsPerExpert =
+        kUbStageRawSlots > layout::kNumFastSrcSlotsPerExpert ? layout::kNumFastSrcSlotsPerExpert : kUbStageRawSlots;
+    constexpr uint32_t kUbStageTotalElems = (kLowLatency and DEEP_GEMM_META_UB_STAGE and kUbStageSlotsPerExpert > 0)
+        ? (kMaxExpertsPerCore * kUbStageSlotsPerExpert) : 1u;
     const uint32_t thread_idx = threadIdx.x;
 
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
@@ -163,14 +178,19 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     }
     const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
 
-    if (core_idx < num_metadata_cores) {
+    const bool use_ub_staging = kLowLatency and DEEP_GEMM_META_UB_STAGE and kUbStageSlotsPerExpert > 0 and
+        (kUbStageSlotsPerExpert >= layout::kNumFastSrcSlotsPerExpert or num_tokens * kConfig.num_topk <= kUbStageSlotsPerExpert);
+    if (core_idx < kNumMetadataCores) {
         uint64_t next_epoch = 0;
-        const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
-        const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;
+        const uint32_t expert_begin = core_idx * kConfig.num_experts / kNumMetadataCores;
+        const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / kNumMetadataCores;
         const auto expert_token_topk_idx = kWorkspace.expert_token_topk_idx.get_ptr(buffer);
         // Metadata owns this UB scratch until the VF completes
         __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
-        static_assert(sizeof(ub_expert_send_count) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
+        __ubuf__ uint32_t ub_expert_token_topk_idx[kUbStageTotalElems];
+        static_assert(sizeof(ub_expert_send_count) + kConfig.num_ranks * sizeof(int64_t) +
+                      (kLowLatency and DEEP_GEMM_META_UB_STAGE ? sizeof(ub_expert_token_topk_idx) : 0) + 1024 <= UBSizeBytes,
+                      "Metadata UB overflow");
 
         // Zero this core's expert counters
         for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads)
@@ -208,12 +228,24 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 if (expert_idx < expert_begin or expert_idx >= expert_end)
                     continue;
                 const uint32_t slot_idx = asc_atomic_add(ub_expert_send_count + expert_idx, 1u);
-                expert_token_topk_idx[static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert + slot_idx] = token_topk_idx;
+                if (use_ub_staging) {
+                    assert(slot_idx < kUbStageSlotsPerExpert);
+                    ub_expert_token_topk_idx[(expert_idx - expert_begin) * kUbStageSlotsPerExpert + slot_idx] = token_topk_idx;
+                } else {
+                    expert_token_topk_idx[static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert + slot_idx] = token_topk_idx;
+                }
             }
         }
-        // Retire each core's staging; core 0 also retires all route initialization
-        asc_threadfence();
-        asc_syncthreads();
+        // Retire GM staging when not UB-staged; in LL UB-staged mode counts and route lists live in UB,
+        // so send_counts fires immediately after CTA sync without waiting on a global GM fence.
+        if constexpr (kLowLatency) {
+            if (not use_ub_staging)
+                asc_threadfence();
+            asc_syncthreads();
+        } else {
+            asc_threadfence();
+            asc_syncthreads();
+        }
         if (core_idx == 0 and thread_idx == 0) {
             *kWorkspace.dispatch_epoch.get_ptr(buffer) = next_epoch;
             if constexpr (not kLowLatency)
@@ -241,11 +273,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const uint32_t dst_rank_idx = expert_idx / kNumExpertsPerRank;
             const uint32_t local_expert_idx = expert_idx % kNumExpertsPerRank;
             const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets);
-            const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
+            const auto token_topk_idx_gm = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
+            const auto token_topk_idx_ub = ub_expert_token_topk_idx + (expert_idx - expert_begin) * kUbStageSlotsPerExpert;
 
             // Ship route weights with indices to avoid per-route remote Scalar reads
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
-                const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
+                const uint32_t token_topk_idx = use_ub_staging ? token_topk_idx_ub[slot_idx] : token_topk_idx_gm[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
                 const auto dst_meta_ptr = kLowLatency
                     ? kWorkspace.fast_src_metadata.get_ptr(remote_base,
@@ -256,6 +289,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 asc_stcg(dst_meta_ptr,
                     (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
             }
+        }
+        if constexpr (kLowLatency) {
+            // Overlap core 0's token_dst_metadata GM fence on non-prefix warps with warp 0's incoming count wait.
+            if (use_ub_staging and core_idx == 0 and thread_idx >= kNumThreadsPerWarp)
+                asc_threadfence();
         }
         if constexpr (not kLowLatency) {
             if (core_idx != 0 and thread_idx == 0)
@@ -335,16 +373,19 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(carry));
         }
     }
-    if (thread_idx < kNumThreadsPerWarp and core_idx < kNumExpertsPerRank) {
+    if (thread_idx < kNumThreadsPerWarp and core_idx < kNumExpertsPerRank)
         asc_threadfence();
-        if (thread_idx == 0) {
-            if constexpr (kConfig.pod_union_phases) {
-                asc_atomic_add(kWorkspace.pod_phase0_blocks.get_ptr(buffer), contributed_phase0_blocks);
-                asc_threadfence();
-            }
-            asc_stcg(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataPrefixesReady);
-            asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer), layout::kCountArrivalBit + num_contributed_m_blocks);
+    if constexpr (kLowLatency and DEEP_GEMM_META_UB_STAGE) {
+        if (core_idx == 0)
+            asc_syncthreads();
+    }
+    if (thread_idx == 0 and core_idx < kNumExpertsPerRank) {
+        if constexpr (kConfig.pod_union_phases) {
+            asc_atomic_add(kWorkspace.pod_phase0_blocks.get_ptr(buffer), contributed_phase0_blocks);
+            asc_threadfence();
         }
+        asc_stcg(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataPrefixesReady);
+        asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer), layout::kCountArrivalBit + num_contributed_m_blocks);
     }
     if (thread_idx == 0) {
         const auto routed_m_block_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(kWorkspace.routed_m_block_count.get_ptr(buffer));

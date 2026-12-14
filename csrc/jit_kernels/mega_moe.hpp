@@ -42,9 +42,20 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                                       args.urma_channels != nullptr and args.urma_rows != nullptr),
                    "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    const int meta_ub_stage = deep_jit::get_env<int>("DG_META_UB_STAGE", 1) != 0 ? 1 : 0;
+    const int early_pull_wide = deep_jit::get_env<int>("DG_EARLY_PULL_WIDE", 1) != 0 ? 1 : 0;
+    const int last_block_urma_first = deep_jit::get_env<int>("DG_LAST_BLOCK_URMA_FIRST", 1) != 0 ? 1 : 0;
+    const int sentinel_chunk_probe = deep_jit::get_env<int>("DG_SENTINEL_CHUNK_PROBE", 1) != 0 ? 1 : 0;
+    const int defer_cqe_raw = deep_jit::get_env<int>("DG_DEFER_FINAL_CQE", 0);
+    const int defer_final_cqe_max_tokens = defer_cqe_raw <= 0 ? 0 : (defer_cqe_raw == 1 ? 64 : defer_cqe_raw);
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_META_UB_STAGE {}
+#define DEEP_GEMM_EARLY_PULL_WIDE {}
+#define DEEP_GEMM_LAST_BLOCK_URMA_FIRST {}
+#define DEEP_GEMM_SENTINEL_CHUNK_PROBE {}
+#define DEEP_GEMM_DEFER_FINAL_CQE_MAX_TOKENS {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -53,6 +64,7 @@ static void __instantiate() {{
 
 )",
         config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0,
+        meta_ub_stage, early_pull_wide, last_block_urma_first, sentinel_chunk_probe, defer_final_cqe_max_tokens,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

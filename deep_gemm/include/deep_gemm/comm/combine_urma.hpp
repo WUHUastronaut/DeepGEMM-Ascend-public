@@ -75,4 +75,47 @@ __aicore__ constexpr uint32_t combine_sentinel_max_idle_backoff(uint32_t num_rem
     return (preload_stages > 0 and num_remaining_tokens <= preload_stages) ? 64u : 256u;
 }
 
+struct SentinelProbeTarget {
+    uint32_t probe_offset;
+    uint32_t pending_mask;
+};
+
+// Scan packed routed rows in UB backwards by chunk_bytes (e.g. 512B URMA packets) to locate the
+// highest-offset chunk still holding sentinel_u64. Prevents repeated full-row loads when a row's
+// tail arrives before an earlier out-of-order chunk (mid-row tearing).
+template <typename U64Ptr>
+__aicore__ inline SentinelProbeTarget combine_sentinel_find_probe_target(
+    U64Ptr ub_inputs_u64, uint32_t routed_valid, uint32_t row_bytes, uint32_t chunk_bytes,
+    uint32_t data_block_bytes, uint64_t sentinel_u64) {
+    const uint32_t tail_offset = row_bytes - data_block_bytes;
+    if (routed_valid == 0 or chunk_bytes == 0 or row_bytes % chunk_bytes != 0 or chunk_bytes < data_block_bytes)
+        return {tail_offset, routed_valid};
+    const uint32_t num_chunks = row_bytes / chunk_bytes;
+    const uint32_t row_u64s = row_bytes / static_cast<uint32_t>(sizeof(uint64_t));
+    const uint32_t chunk_u64s = chunk_bytes / static_cast<uint32_t>(sizeof(uint64_t));
+    for (uint32_t c = num_chunks; c-- > 0;) {
+        const uint32_t u64_off = (c + 1) * chunk_u64s - 1;
+        uint32_t missing_mask = 0;
+        uint32_t row_idx = 0;
+        for (uint32_t route = 0, m = routed_valid; m != 0; ++route, m >>= 1u) {
+            if ((m & 1u) == 0)
+                continue;
+            if (ub_inputs_u64[static_cast<uint64_t>(row_idx) * row_u64s + u64_off] == sentinel_u64)
+                missing_mask |= 1u << route;
+            ++row_idx;
+        }
+        if (missing_mask != 0)
+            return {(c + 1) * chunk_bytes - data_block_bytes, missing_mask};
+    }
+    return {tail_offset, routed_valid};
+}
+
+__aicore__ constexpr bool combine_urma_defer_final_cqe(uint32_t max_tokens, bool low_latency, bool sentinel,
+                                                       bool pod_union_off, uint32_t num_ranks,
+                                                       uint32_t num_tokens, uint32_t num_routed_m_blocks,
+                                                       uint32_t num_ring_blocks) {
+    return max_tokens > 0 and low_latency and sentinel and pod_union_off and
+        num_ranks > 1 and num_tokens <= max_tokens and num_routed_m_blocks <= num_ring_blocks;
+}
+
 } // namespace deep_gemm::mega_moe::comm
