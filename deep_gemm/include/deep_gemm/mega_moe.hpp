@@ -2081,8 +2081,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const bool can_pull_now = metadata_ready or (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m);
         const bool shared_l1_needs_credit = num_shared_m_blocks * kConfig.get_num_shared_linear1_n_blocks() > kNumAICores and
             asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms;
-        if (kLowLatency and ((epi.phase == sched::BlockPhase::kSharedLinear1 and can_pull_now and not shared_l1_needs_credit and pull.pool_block_idx < first_pull_end) or
-                           (epi.phase == sched::BlockPhase::kSharedLinear2 and not routed_push_submitted)))
+        const bool early_shared_l2 = sched::use_early_shared_linear2<kWorkspace, kLowLatency>(num_shared_m_blocks);
+        if (kLowLatency and not early_shared_l2 and
+            ((epi.phase == sched::BlockPhase::kSharedLinear1 and can_pull_now and not shared_l1_needs_credit and pull.pool_block_idx < first_pull_end) or
+             (epi.phase == sched::BlockPhase::kSharedLinear2 and not routed_push_submitted)))
             return;
 
         // Issued tasks still need their FIX completion event

@@ -230,7 +230,75 @@ static void test_v5_lag() {
     }
 }
 
+static void test_early_shared_l2_schedule() {
+    const std::array<uint32_t, 4> widths{
+        kConfig.get_num_linear1_n_blocks(), kConfig.get_num_linear2_n_blocks(),
+        kConfig.get_num_shared_linear1_n_blocks(), kConfig.get_num_linear2_n_blocks()};
+    for (const uint32_t num_tokens : {0u, 32u, 64u, 256u, 512u}) {
+        const uint32_t shared_blocks = num_tokens ? (num_tokens + layout::BLOCK_M - 1) / layout::BLOCK_M : 0u;
+        const bool expect_early = sched::use_early_shared_linear2<kDefaultWorkspace, true>(shared_blocks);
+        assert(expect_early == (DEEP_GEMM_EARLY_SHARED_L2 != 0 && !DEEP_GEMM_NATIVE_A4 && shared_blocks == 1));
+        for (const uint32_t total : {0u, 6u, 12u, 24u}) {
+            std::array<std::vector<int>, 4> seen;
+            for (size_t i = 0; i < seen.size(); ++i)
+                seen[i].resize(widths[i] * (i < 2 ? total : shared_blocks));
+            for (uint32_t core = 0; core < kNumAICores; ++core) {
+                // Compare AIC (metadata_ready arrives after kNone) vs AIV1 (metadata_ready already true).
+                std::vector<std::pair<uint32_t, uint32_t>> seq_delayed, seq_ready;
+                {
+                    sched::LinearTaskState state;
+                    bool meta_ready = false;
+                    bool saw_routed = false;
+                    while (true) {
+                        sched::BlockPhase phase;
+                        const uint32_t task = sched::take_linear_task<kDefaultWorkspace, true>(
+                            num_tokens, meta_ready ? total : 0u, state, core, phase, meta_ready);
+                        if (phase == sched::BlockPhase::kNone) {
+                            assert(!meta_ready);
+                            meta_ready = true;
+                            continue;
+                        }
+                        if (phase == sched::BlockPhase::kDone)
+                            break;
+                        const uint32_t pi = static_cast<uint32_t>(phase) - 1;
+                        seq_delayed.emplace_back(pi, task);
+                        assert(task < seen[pi].size());
+                        ++seen[pi][task];
+                        if (phase == sched::BlockPhase::kSharedLinear2) {
+                            if (expect_early) {
+                                assert(!meta_ready && !saw_routed);
+                            } else {
+                                assert(meta_ready);
+                            }
+                        } else if (pi < 2) {
+                            saw_routed = true;
+                        }
+                    }
+                }
+                {
+                    sched::LinearTaskState state;
+                    while (true) {
+                        sched::BlockPhase phase;
+                        const uint32_t task = sched::take_linear_task<kDefaultWorkspace, true>(
+                            num_tokens, total, state, core, phase, true);
+                        if (phase == sched::BlockPhase::kDone)
+                            break;
+                        assert(phase != sched::BlockPhase::kNone);
+                        seq_ready.emplace_back(static_cast<uint32_t>(phase) - 1, task);
+                    }
+                }
+                // AIC and AIV1 must visit the exact same tasks in the exact same order on every core.
+                assert(seq_delayed == seq_ready);
+            }
+            for (const auto& tasks : seen)
+                for (int count : tasks)
+                    assert(count == 1);
+        }
+    }
+}
+
 int main() {
+    test_early_shared_l2_schedule();
     test_v5_lag();
     for (uint32_t rank : {0u, 31u, 32u, 63u}) {
         test_source_groups<kWorkspace>(rank, false);

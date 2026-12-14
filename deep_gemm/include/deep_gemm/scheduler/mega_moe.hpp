@@ -1,5 +1,15 @@
 #pragma once
 
+#ifndef DEEP_GEMM_NATIVE_A4
+#define DEEP_GEMM_NATIVE_A4 0
+#endif
+#ifndef DEEP_GEMM_EARLY_SHARED_L2
+#define DEEP_GEMM_EARLY_SHARED_L2 1
+#endif
+#ifndef DEEP_GEMM_L1_LOOKAHEAD
+#define DEEP_GEMM_L1_LOOKAHEAD 2
+#endif
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -108,6 +118,14 @@ __aicore__ inline uint32_t combine_window_end(__gm__ uint8_t* buffer, uint32_t b
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
 template <const auto& kWorkspace, bool kLowLatency>
+__aicore__ constexpr bool use_early_shared_linear2(uint32_t num_shared_m_blocks) {
+    constexpr auto& kConfig = kWorkspace.config;
+    return (DEEP_GEMM_EARLY_SHARED_L2 != 0) and kLowLatency and not DEEP_GEMM_NATIVE_A4 and
+        not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and
+        num_shared_m_blocks == 1;
+}
+
+template <const auto& kWorkspace, bool kLowLatency>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true,
@@ -119,6 +137,7 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains,
         kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains};
     const uint32_t num_shared_m_blocks = kConfig.num_shared_experts > 0 ? ceil_div(num_shared_tokens, layout::BLOCK_M) : 0;
+    const bool early_shared_l2 = use_early_shared_linear2<kWorkspace, kLowLatency>(num_shared_m_blocks);
     auto& [l1_base, l2_base, shared_l1_base, shared_l2_base] = state.task_base;
     const uint32_t domain_idx = core_idx / kNumAICoresPerDomain;
     const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;
@@ -157,7 +176,8 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         BlockPhase phase;
         if (shared_l1_base < num_shared_l1_tasks) {
             phase = BlockPhase::kSharedLinear1;
-        } else if (metadata_ready and shared_l2_base < num_shared_l2_tasks and (not kLowLatency or routed_done)) {
+        } else if (shared_l2_base < num_shared_l2_tasks and
+                   (early_shared_l2 or (metadata_ready and (not kLowLatency or routed_done)))) {
             phase = BlockPhase::kSharedLinear2;
         } else {
             block_phase = metadata_ready ? BlockPhase::kDone : BlockPhase::kNone;
@@ -169,13 +189,14 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             if (not is_linear1 and l1_base < num_l1_tasks) {
                 const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
-                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? static_cast<uint32_t>(DEEP_GEMM_L1_LOOKAHEAD) * num_local_n_blocks[0] : kNumAICoresPerDomain);
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }
 
         // Partition N-blocks across locality domains; distribute each domain's tasks cyclically.
-        const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
+        const uint32_t shared_l2_offset = early_shared_l2 ? num_shared_l1_tasks : (num_shared_l1_tasks + num_l1_tasks + num_l2_tasks);
+        const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, shared_l2_offset};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
         const uint32_t local_task_idx = state.task_base[phase_idx] +
             (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;
