@@ -166,11 +166,18 @@ static void test_ub_meta_cache_and_reduce_heuristics() {
     assert(combine_sentinel_max_idle_backoff(1u, 0u) == 256u);
 }
 
+static void test_pull_stages_budget() {
+    assert(combine_urma_pull_stages(true, 3u, 4u, 190000u, 5280u, UBSizeBytes) == 4u);
+    assert(combine_urma_pull_stages(false, 3u, 4u, 190000u, 5280u, UBSizeBytes) == 3u);
+    assert(combine_urma_pull_stages(true, 3u, 4u, UBSizeBytes - 1024u, 5280u, UBSizeBytes) == 3u);
+}
+
 int main() {
     test_perm_bijection_and_stagger();
     test_owned_rows_and_local_remote_partition();
     test_dispatch_stagger_bijection_and_step();
     test_dispatch_stagger_preserves_urma_lane_balance();
     test_ub_meta_cache_and_reduce_heuristics();
+    test_pull_stages_budget();
     return 0;
 }

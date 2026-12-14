@@ -63,6 +63,14 @@ __aicore__ constexpr bool combine_sentinel_start_speculative(uint32_t num_remain
     return preload_stages > 0 and num_remaining_tokens > preload_stages;
 }
 
+__aicore__ constexpr uint32_t combine_urma_pull_stages(bool low_latency, uint32_t base_stages, uint32_t wide_stages,
+                                                       uint32_t base_end_addr, uint32_t stage_bytes, uint32_t ub_limit) {
+    if (not low_latency or wide_stages <= base_stages)
+        return base_stages;
+    const uint32_t extra_bytes = (wide_stages - base_stages) * stage_bytes;
+    return (base_end_addr + extra_bytes <= ub_limit) ? wide_stages : base_stages;
+}
+
 __aicore__ constexpr uint32_t combine_sentinel_max_idle_backoff(uint32_t num_remaining_tokens, uint32_t preload_stages) {
     return (preload_stages > 0 and num_remaining_tokens <= preload_stages) ? 64u : 256u;
 }
