@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <numeric>
+#include <tuple>
 #include <vector>
 
 using namespace deep_gemm;
@@ -166,11 +167,186 @@ static void test_ub_meta_cache_and_reduce_heuristics() {
     assert(combine_sentinel_max_idle_backoff(1u, 0u) == 256u);
 }
 
+static void test_small_bs_disjoint_core_split_and_lane_balance() {
+    std::array<uint32_t, kSmallBsDisjointUrmaCores> urma_seen{};
+    std::array<uint32_t, kSmallBsDisjointMemCores> mem_seen{};
+    std::array<uint32_t, 2> urma_by_domain{};
+    std::array<uint32_t, 2> mem_by_domain{};
+    for (uint32_t core = 0; core < kNumAICores; ++core) {
+        const int32_t u = combine_small_bs_urma_slot(core);
+        const int32_t m = combine_small_bs_mem_slot(core);
+        assert((u >= 0) != (m >= 0));
+        assert(combine_small_bs_is_urma_core(core) == (u >= 0));
+        const uint32_t domain = core / kNumAICoresPerDomain;
+        if (u >= 0) {
+            assert(static_cast<uint32_t>(u) < kSmallBsDisjointUrmaCores);
+            // Slot mod 4 must match core mod 4 so (row % 12 == slot) preserves (row % 4 == core % 4).
+            assert((static_cast<uint32_t>(u) % 4u) == (core % 4u));
+            ++urma_seen[static_cast<uint32_t>(u)];
+            ++urma_by_domain[domain];
+        } else {
+            assert(static_cast<uint32_t>(m) < kSmallBsDisjointMemCores);
+            ++mem_seen[static_cast<uint32_t>(m)];
+            ++mem_by_domain[domain];
+        }
+    }
+    for (uint32_t v : urma_seen)
+        assert(v == 1);
+    for (uint32_t v : mem_seen)
+        assert(v == 1);
+    assert(urma_by_domain[0] == 6 && urma_by_domain[1] == 6);
+    assert(mem_by_domain[0] == 10 && mem_by_domain[1] == 10);
+
+    // Every rank on EP32/EP64 must get exact QP 9+3 (9 cores on 6-port lane 0, 3 cores on 2-port lane 1).
+    for (const uint32_t world : {32u, 64u}) {
+        for (uint32_t rank = 0; rank < world; ++rank) {
+            uint32_t lane0 = 0, lane1 = 0;
+            for (uint32_t core = 0; core < kNumAICores; ++core) {
+                if (!combine_small_bs_is_urma_core(core))
+                    continue;
+                if (combine_lane(core, rank, world) == 0)
+                    ++lane0;
+                else
+                    ++lane1;
+            }
+            assert(lane0 == 9 && lane1 == 3);
+        }
+    }
+}
+
+static void test_small_bs_hybrid_row_bijection_and_ratios() {
+    // Exhaustive bijection across valid_m, block index, and every cross_mem_n19 in [0..19].
+    for (const uint32_t cross_n19 : {0u, 1u, 6u, 10u, 15u, 19u}) {
+        for (uint32_t blk = 0; blk < 6; ++blk) {
+            for (const uint32_t valid_m : {0u, 1u, 11u, 12u, 19u, 20u, 32u, 64u, 128u, 193u, 256u}) {
+                std::vector<uint32_t> sent_urma(valid_m, 0);
+                std::vector<uint32_t> sent_mem(valid_m, 0);
+                for (uint32_t core = 0; core < kNumAICores; ++core) {
+                    if (combine_small_bs_is_urma_core(core)) {
+                        const uint32_t slot = static_cast<uint32_t>(combine_small_bs_urma_slot(core));
+                        const uint32_t owned = combine_urma_owned_rows(slot, valid_m, kSmallBsDisjointUrmaCores);
+                        if (owned == 0)
+                            continue;
+                        const uint32_t stride = combine_urma_perm_stride(owned);
+                        uint32_t perm_idx = combine_urma_perm_start(core % 64, blk, owned);
+                        for (uint32_t k = 0; k < owned; ++k) {
+                            const uint32_t row = slot + perm_idx * kSmallBsDisjointUrmaCores;
+                            perm_idx += stride;
+                            if (perm_idx >= owned)
+                                perm_idx -= owned;
+                            assert(row < valid_m);
+                            const uint32_t dst_rank = (row * 5u + blk * 11u) % 64u;
+                            const bool has_peer = (dst_rank / 8u) != 0u;  // rank 0's host is ranks 0..7
+                            if (!combine_small_bs_route_to_mem(has_peer, row, blk, cross_n19))
+                                ++sent_urma[row];
+                        }
+                    } else {
+                        const uint32_t slot = static_cast<uint32_t>(combine_small_bs_mem_slot(core));
+                        const uint32_t owned = combine_urma_owned_rows(slot, valid_m, kSmallBsDisjointMemCores);
+                        if (owned == 0)
+                            continue;
+                        const uint32_t stride = combine_urma_perm_stride(owned);
+                        uint32_t perm_idx = combine_urma_perm_start(core % 64, blk, owned);
+                        for (uint32_t k = 0; k < owned; ++k) {
+                            const uint32_t row = slot + perm_idx * kSmallBsDisjointMemCores;
+                            perm_idx += stride;
+                            if (perm_idx >= owned)
+                                perm_idx -= owned;
+                            assert(row < valid_m);
+                            const uint32_t dst_rank = (row * 5u + blk * 11u) % 64u;
+                            const bool has_peer = (dst_rank / 8u) != 0u;
+                            if (combine_small_bs_route_to_mem(has_peer, row, blk, cross_n19))
+                                ++sent_mem[row];
+                        }
+                    }
+                }
+                for (uint32_t row = 0; row < valid_m; ++row) {
+                    const uint32_t dst_rank = (row * 5u + blk * 11u) % 64u;
+                    const bool has_peer = (dst_rank / 8u) != 0u;
+                    assert(sent_urma[row] + sent_mem[row] == 1u);
+                    if (!has_peer)
+                        assert(sent_mem[row] == 1u && sent_urma[row] == 0u);
+                    if (cross_n19 == 0u && has_peer)
+                        assert(sent_urma[row] == 1u && sent_mem[row] == 0u);
+                    if (cross_n19 == kSmallBsCrossMemDenom)
+                        assert(sent_mem[row] == 1u && sent_urma[row] == 0u);
+                }
+            }
+        }
+    }
+
+    // Verify default EP64 total MEM fractions (~59% at BS32, ~40% at BS64, 12.5% at BS128).
+    assert(combine_small_bs_default_cross_mem_n19(32u, 64u) == 10u);
+    assert(combine_small_bs_default_cross_mem_n19(64u, 64u) == 6u);
+    assert(combine_small_bs_default_cross_mem_n19(128u, 64u) == 0u);
+    assert(combine_small_bs_default_cross_mem_n19(32u, 16u) == 0u);
+
+    for (const auto& [bs, lo_pct, hi_pct] : std::array<std::tuple<uint32_t, double, double>, 3>{{
+             {32u, 0.55, 0.63},
+             {64u, 0.37, 0.44},
+             {128u, 0.12, 0.13},
+         }}) {
+        const uint32_t cross_n19 = combine_small_bs_default_cross_mem_n19(bs, 64u);
+        uint32_t total = 0, mem = 0;
+        for (uint32_t blk = 0; blk < 6; ++blk) {
+            for (uint32_t row = 0; row < bs; ++row) {
+                const uint32_t dst_rank = (row + blk * 17u) % 64u;
+                const bool has_peer = (dst_rank / 8u) != 0u;
+                ++total;
+                if (combine_small_bs_route_to_mem(has_peer, row, blk, cross_n19))
+                    ++mem;
+            }
+        }
+        const double frac = static_cast<double>(mem) / static_cast<double>(total);
+        assert(frac >= lo_pct && frac <= hi_pct);
+    }
+}
+
+static void test_small_bs_disjoint_preserves_peer_lane_balance() {
+    // Under BS128 (cross_n19 = 0), every cross-host peer still receives exact 3:1 traffic across 6-port / 2-port planes.
+    constexpr uint32_t world = 64u;
+    constexpr uint32_t source_rows = 2u;  // 128 * 6 / 384 = 2 rows per peer per local expert
+    constexpr uint32_t expert_rows = source_rows * world;
+    uint32_t stride = (expert_rows + world - 1) / world;
+    while (std::gcd(stride, expert_rows) != 1)
+        ++stride;
+    for (uint32_t rank = 0; rank < world; ++rank) {
+        std::array<uint32_t, 2> total_by_lane{};
+        for (uint32_t core = 0; core < kNumAICores; ++core) {
+            if (!combine_small_bs_is_urma_core(core))
+                continue;
+            const uint32_t slot = static_cast<uint32_t>(combine_small_bs_urma_slot(core));
+            const uint32_t lane = combine_lane(core, rank, world);
+            for (uint32_t row = slot; row < expert_rows; row += kSmallBsDisjointUrmaCores) {
+                const uint32_t idx = dispatch_staggered_src_m_idx(row, rank, stride, expert_rows);
+                const uint32_t peer = idx / source_rows;
+                if (peer / 8u != rank / 8u)
+                    ++total_by_lane[lane];
+            }
+        }
+        // 56 cross-host peers * 2 rows = 112 rows -> 84 on lane 0 (3/4), 28 on lane 1 (1/4).
+        assert(total_by_lane[0] == 84u && total_by_lane[1] == 28u);
+    }
+}
+
+static void test_pull_stages_budget() {
+    // H=5120, EP64 URMA: base_end ~= 189 KiB, stage = 5280 B -> 4 pull stages fits cleanly in 256 KiB.
+    assert(combine_urma_pull_stages(true, 3u, 4u, 190000u, 5280u, UBSizeBytes) == 4u);
+    // Streaming (!kLowLatency) keeps 3 pull stages to preserve early-reduce UB.
+    assert(combine_urma_pull_stages(false, 3u, 4u, 190000u, 5280u, UBSizeBytes) == 3u);
+    // Tight UB falls back to 3 pull stages.
+    assert(combine_urma_pull_stages(true, 3u, 4u, UBSizeBytes - 1024u, 5280u, UBSizeBytes) == 3u);
+}
+
 int main() {
     test_perm_bijection_and_stagger();
     test_owned_rows_and_local_remote_partition();
     test_dispatch_stagger_bijection_and_step();
     test_dispatch_stagger_preserves_urma_lane_balance();
     test_ub_meta_cache_and_reduce_heuristics();
+    test_small_bs_disjoint_core_split_and_lane_balance();
+    test_small_bs_hybrid_row_bijection_and_ratios();
+    test_small_bs_disjoint_preserves_peer_lane_balance();
+    test_pull_stages_budget();
     return 0;
 }

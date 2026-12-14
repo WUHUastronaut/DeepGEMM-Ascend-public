@@ -2,6 +2,12 @@
 #ifndef DEEP_GEMM_NATIVE_A4
 #define DEEP_GEMM_NATIVE_A4 0
 #endif
+#ifndef DEEP_GEMM_SMALL_BS_HYBRID
+#define DEEP_GEMM_SMALL_BS_HYBRID 1
+#endif
+#ifndef DEEP_GEMM_SMALL_BS_CROSS_MEM_N19
+#define DEEP_GEMM_SMALL_BS_CROSS_MEM_N19 0
+#endif
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/combine_urma.hpp>
@@ -103,8 +109,9 @@ constexpr IntraBlockEvent<1> kLinear1Full{0}, kLinear1Empty{0};
 // AIC/AIV1 Linear2: FIX -> MTE3 full, MTE3 -> FIX empty
 constexpr IntraBlockEvent<1> kLinear2Full{kNumEpilogueStages}, kLinear2Empty{kNumEpilogueStages};
 
-// AIV1: pull events 0–2; push is limited by UB capacity and 32 BufferIDs, or 3 with early reduction
+// AIV1: pull events 0–3 (3 in streaming, up to 4 in LL); push is limited by UB capacity and 32 BufferIDs
 constexpr uint32_t kNumPullStages = 3;
+constexpr uint32_t kNumPullStagesLL = 4;
 constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPullFull{0};
@@ -114,12 +121,12 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_S> kPeerOffsetsFull{0};
 
 // AIV0/AIV1: reduce events 5–7, sentinel polling events 3–4, UB reuse, and output completion
 constexpr uint32_t kNumReduceStages = 2, kMaxReduceStages = 3;
-static_assert(kNumPullStages + kMaxReduceStages <= kNumPipeEvents);
+static_assert(kNumPullStagesLL + 1 + kMaxReduceStages <= kNumPipeEvents);
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kSentinelUBReady{3};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kSentinelFillDone{3};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kSentinelLoaded{4};
 constexpr PipeEvent<PIPE_V, PIPE_S> kSentinelChecked{5};
-constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{3};
+constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{4};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTailProbeFull{3};
 constexpr uint32_t kSentinelStatusBytes = 256;
@@ -1602,26 +1609,45 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<float> ub_route_weights(1, STORE_BLOCK_M, ub_accum.offset(kNumEpilogueStages));
     constexpr ub_ptr<int16_t> ub_output_sf(kNumOutputSFPairs, STORE_BLOCK_M, ub_route_weights.offset(1));
 
-    constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
-    constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
-                                         ub_pull_token.offset(kNumPullStages));
-
-    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kNumPullStages), kNumUBAlignmentBytes));
-
-    // Progress stays separate; push and early reduction share only the optional stages
-    constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
-    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
+    constexpr uint32_t kPullSFAlignedElems = aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t);
+    constexpr uint32_t kPullStageBytes = kConfig.hidden * sizeof(float8_e4m3_t) + kPullSFAlignedElems * sizeof(int16_t);
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - kDataBlockBytes);
     constexpr uint32_t kPushUBEnd = (kLowLatency and not kSentinel) ? ub_ready_sentinel.addr : UBSizeBytes;
-    static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= kPushUBEnd, "AIV1 push UB overflow");
-    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
-    if constexpr (not kLowLatency and kRMSNorm)
-        static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
     static_assert(BLOCK_M % kNumAICores == 0);
     constexpr uint32_t kMaxOwnedRowsPerBlock = BLOCK_M / kNumAICores;
 #if DEEP_GEMM_COMBINE_URMA
     constexpr uint32_t kUrmaPushStages = 3;
     using JettyState = urma::State<kConfig.num_ranks>;
+    constexpr uint32_t kBasePullEndAddr =
+        aligned(aligned(ub_output_sf.offset(kNumEpilogueStages) + kNumPullStages * kPullStageBytes, kNumUBAlignmentBytes) +
+                kConfig.num_ranks * static_cast<uint32_t>(sizeof(int64_t)), kNumUBAlignmentBytes) +
+        kNumUBAlignmentBytes;
+    constexpr uint32_t kBaseUrmaEndAddr =
+        aligned(aligned(kBasePullEndAddr + kUrmaPushStages * kConfig.hidden * static_cast<uint32_t>(sizeof(bfloat16_t)), uint32_t{32}) +
+                static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64}) +
+        (kCombineWqeRows + 1) * urma::kNumWQEBBBytes +
+        aligned(comm::kCombineMetaCacheMaxBlocks * kMaxOwnedRowsPerBlock * static_cast<uint32_t>(sizeof(uint32_t)), kDataBlockBytes);
+    constexpr uint32_t kPullStages = comm::combine_urma_pull_stages(
+        kLowLatency, kNumPullStages, kNumPullStagesLL, kBaseUrmaEndAddr, kPullStageBytes, kPushUBEnd);
+#else
+    constexpr uint32_t kPullStages = kNumPullStages;
+#endif
+    static_assert(kPullEmpty.base + kPullStages <= kTokenMetaUBEmpty.base and kTokenMetaUBEmpty.base < kReduceEmpty.base,
+                  "Pull/reduce PipeEvent overlap");
+
+    constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
+    constexpr ub_ptr<int16_t> ub_pull_sf(1, kPullSFAlignedElems, ub_pull_token.offset(kPullStages));
+
+    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kPullStages), kNumUBAlignmentBytes));
+
+    // Progress stays separate; push and early reduction share only the optional stages
+    constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
+    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
+    static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= kPushUBEnd, "AIV1 push UB overflow");
+    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
+    if constexpr (not kLowLatency and kRMSNorm)
+        static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
+#if DEEP_GEMM_COMBINE_URMA
     constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(kUrmaPushStages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
     constexpr uint32_t wqe_end_addr = wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes;
@@ -1629,6 +1655,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // V0 Dispatch and Combine visit the same owned rows. Keep their routing metadata in UB.
     constexpr uint32_t kCombineMetaCacheBlocks = comm::combine_urma_meta_cache_blocks(
         kConfig.pod_union_sync == layout::PodUnionSync::kOff, wqe_end_addr, kPushUBEnd, kMaxOwnedRowsPerBlock);
+    constexpr uint32_t kBlockMetaBytes = aligned(BLOCK_M * static_cast<uint32_t>(sizeof(uint32_t)), kDataBlockBytes);
+    constexpr ub_ptr<uint32_t> ub_block_meta(1, BLOCK_M, kPushUBEnd - kBlockMetaBytes);
+    constexpr bool kCanSmallBsDisjoint =
+        kLowLatency and kSentinel and kConfig.pod_union_sync == layout::PodUnionSync::kOff and
+        kConfig.num_ranks > 1 and kConfig.num_ranks <= 64 and
+        (DEEP_GEMM_SMALL_BS_HYBRID != 0) and
+        wqe_end_addr <= ub_block_meta.addr and
+        kBlockMetaBytes >= kConfig.num_ranks * static_cast<uint32_t>(sizeof(uint64_t));
+    constexpr uint32_t kDisjointMemPushStagesRaw =
+        ub_block_meta.addr > ub_push_token.addr ? (ub_block_meta.addr - ub_push_token.addr) / ub_push_token.size_per_stage() : 0u;
+    constexpr uint32_t kDisjointMemPushStages =
+        kDisjointMemPushStagesRaw < kNumPushStages ? kDisjointMemPushStagesRaw : kNumPushStages;
+    static_assert(not kCanSmallBsDisjoint or kDisjointMemPushStages >= kUrmaPushStages, "Disjoint MEM push stages overflow");
+    static_assert(not kCanSmallBsDisjoint or ub_push_token.offset(kDisjointMemPushStages) <= ub_block_meta.addr, "Disjoint MEM push/meta UB overlap");
 #else
     constexpr uint32_t kCombineMetaCacheBlocks = 0;
 #endif
@@ -1663,7 +1703,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
     notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
-    notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+    notify<PIPE_MTE3, PIPE_MTE2, kPullStages>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
     const uint64_t active_bank_elems = active_bank * kWorkspace.combine_bank_elems;
@@ -1674,8 +1714,24 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         ub_ready_sentinel.ptr()[0] = ~uint64_t{0};
     asc_sync_data_barrier(DSB_UB);
     copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
-    notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 #if DEEP_GEMM_COMBINE_URMA
+    const bool use_small_bs_disjoint = kCanSmallBsDisjoint and num_tokens <= comm::kSmallBsHybridMaxTokens;
+    const int32_t small_bs_urma_slot = comm::combine_small_bs_urma_slot(core_idx);
+    const int32_t small_bs_mem_slot = comm::combine_small_bs_mem_slot(core_idx);
+    const bool is_disjoint_urma_core = use_small_bs_disjoint and small_bs_urma_slot >= 0;
+    const bool is_disjoint_mem_core = use_small_bs_disjoint and small_bs_mem_slot >= 0;
+    const uint32_t small_bs_cross_mem_n19 =
+        (DEEP_GEMM_SMALL_BS_CROSS_MEM_N19 < 0)
+            ? comm::combine_small_bs_default_cross_mem_n19(num_tokens, kConfig.num_ranks)
+            : static_cast<uint32_t>(DEEP_GEMM_SMALL_BS_CROSS_MEM_N19);
+    // Disjoint MEM cores only read the lane-0 peer handle table (512 B) to identify cross-node peers,
+    // avoiding all JettyState cache DMA, sq_head/cq_tail reads, and CQE polling.
+    if (is_disjoint_mem_core) {
+        const auto peer_table = static_cast<__gm__ uint64_t*>(urma_channels) + kNumAICores;
+        copy_gm_to_ub(ub_block_meta.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(peer_table),
+                      1, kConfig.num_ranks * sizeof(uint64_t), kConfig.num_ranks * sizeof(uint64_t));
+    }
+    notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
     static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
     static_assert(kMaxOwnedRowsPerBlock <= 32, "URMA local_row_mask assumes <= 32 owned rows per block");
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
@@ -1684,11 +1740,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Use kSyncFlush=true so each submit_urma drains SQ WQE DMA once via kCombineWqeDone (no redundant kCommDone wait).
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone, true> jetty(
         jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), rank_idx);
-    jetty.begin_init(urma_channels, core_idx, jetty_cache_gm);
+    if (not is_disjoint_mem_core)
+        jetty.begin_init(urma_channels, core_idx, jetty_cache_gm);
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     uint32_t initial_urma_head = 0;
     bool jetty_ready = false;
+    uint64_t remote_peer_mask = 0;
+#else
+    notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+#endif
     uint32_t num_nop_wqes = 0;
     bool has_unsignaled = false;
     uint32_t send_trace = MAX_DYNAMIC_ITER;
@@ -1753,6 +1814,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+#if DEEP_GEMM_COMBINE_URMA
+    if (is_disjoint_mem_core) {
+        const auto handles = reinterpret_cast<const __ubuf__ volatile uint64_t*>(ub_block_meta.ptr());
+        for (uint32_t peer_idx = 0; peer_idx < kConfig.num_ranks; ++ peer_idx) {
+            if (handles[peer_idx] != 0)
+                remote_peer_mask |= uint64_t{1} << peer_idx;
+        }
+    }
+#endif
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
         const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
@@ -1904,7 +1974,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 // scale 行有 padding 的形状不能用下面的紧排 DMA。
                 if constexpr (kConfig.num_input_sf_pairs * sizeof(int16_t) % kNumUBAlignmentBytes == 0) {
                     if (pull.pool_block_idx < num_first_wave_blocks and
-                        dispatch_pair_room(m_idx_in_block, pull.valid_m, kNumAICores, stage_idx, kNumPullStages) and
+                        dispatch_pair_room(m_idx_in_block, pull.valid_m, kNumAICores, stage_idx, kPullStages) and
                         pull.src_m_step != 0 and
                         dispatch_pair_same_peer(pull.src_m_idx, peer_begin, pull.src_m_end[src_rank_idx] - pull.src_prefix)) {
                         const auto second_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
@@ -1936,7 +2006,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t rows = src_token_stride != 0 ? 2 : 1;
             const uint32_t src_stride = rows == 2 ? src_token_stride : 1;
             const uint32_t dst_stride = rows == 2 ? kNumAICores : 1;
-            pull.stage_idx = (stage_idx + rows) % kNumPullStages;
+            pull.stage_idx = (stage_idx + rows) % kPullStages;
             constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
             if constexpr (kTimer) {
                 dispatch_rows += rows;
@@ -1989,7 +2059,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint32_t packed_src_metadata = static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24);
                 asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, dst), static_cast<uint32_t>(metadata >> 32));
                 if constexpr (kCombineMetaCacheBlocks > 0) {
+#if DEEP_GEMM_COMBINE_URMA
+                    if (not use_small_bs_disjoint and pull.pool_block_idx < kCombineMetaCacheBlocks) {
+#else
                     if (pull.pool_block_idx < kCombineMetaCacheBlocks) {
+#endif
                         ub_src_metadata.ptr()[pull.pool_block_idx * kMaxOwnedRowsPerBlock + row_in_block / kNumAICores] = packed_src_metadata;
                         return;
                     }
@@ -2195,13 +2269,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 kConfig.get_num_linear2_n_blocks())) {
 #if DEEP_GEMM_COMBINE_URMA
             // 等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
-            if (jetty_ready and jetty.num_written_wqes >= overlap_rows)
+            if (not is_disjoint_mem_core and jetty_ready and jetty.num_written_wqes >= overlap_rows)
                 submit_urma();
 #endif
             return;
         }
 #if DEEP_GEMM_COMBINE_URMA
-        ensure_jetty_ready();
+        if (not is_disjoint_mem_core)
+            ensure_jetty_ready();
 #endif
 
         const uint32_t pool_block_idx = push.pool_block_idx;
@@ -2225,6 +2300,127 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         };
 
 #if DEEP_GEMM_COMBINE_URMA
+        if (use_small_bs_disjoint) {
+            if (push.valid_m > 0) {
+                const uint32_t meta_bytes = aligned(push.valid_m * static_cast<uint32_t>(sizeof(uint32_t)), kDataBlockBytes);
+                copy_gm_to_ub(ub_block_meta.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(src_metadata_base),
+                              1, meta_bytes, meta_bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+                wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+                const auto block_meta = reinterpret_cast<const __ubuf__ volatile uint32_t*>(ub_block_meta.ptr());
+                if (is_disjoint_urma_core) {
+                    // Dedicated QP 9+3 URMA cores: emit only URMA WQEs (zero MEM MTE3 head-of-line blocking).
+                    const uint32_t first_row = static_cast<uint32_t>(small_bs_urma_slot);
+                    const uint32_t owned_rows = comm::combine_urma_owned_rows(first_row, push.valid_m, comm::kSmallBsDisjointUrmaCores);
+                    if (owned_rows > 0) {
+                        const uint32_t perm_stride = comm::combine_urma_perm_stride(owned_rows);
+                        uint32_t perm_idx = comm::combine_urma_perm_start(rank_idx, pool_block_idx, owned_rows);
+                        for (uint32_t k = 0; k < owned_rows; ++ k) {
+                            const uint32_t row_ord = perm_idx;
+                            perm_idx += perm_stride;
+                            if (perm_idx >= owned_rows)
+                                perm_idx -= owned_rows;
+                            const uint32_t m_idx_in_block = first_row + row_ord * comm::kSmallBsDisjointUrmaCores;
+                            const uint32_t combine_metadata = block_meta[m_idx_in_block];
+                            const uint32_t dst_rank_idx = combine_metadata >> 24;
+                            if (comm::combine_small_bs_route_to_mem(
+                                    jetty.has_peer(dst_rank_idx), m_idx_in_block, pool_block_idx, small_bs_cross_mem_n19))
+                                continue;
+                            if (jetty.num_written_wqes == 0) {
+                                if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
+                                    jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
+                                    submit_urma(true);
+                                    retire_urma();
+                                }
+                                if constexpr (kTimer && kConfig.num_ranks > 1)
+                                    send_trace = timer.begin(AIV_COMBINE_URMA_SEND);
+                                jetty.begin_stage(jetty_state->head);
+                            }
+                            const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
+                            const auto src = src_block + m_idx_in_block * kConfig.hidden;
+                            const uint64_t dst_offset = kWorkspace.combine_input.offset +
+                                (active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden) * sizeof(bfloat16_t);
+                            jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
+                                                              kConfig.hidden * sizeof(bfloat16_t));
+                            if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
+                                submit_urma(false);
+                        }
+                    }
+                } else {
+                    // Dedicated disjoint MEM cores: emit intra-node and small-BS cross-node MEM rows using expanded UB stages.
+                    const uint32_t first_row = static_cast<uint32_t>(small_bs_mem_slot);
+                    const uint32_t owned_rows = comm::combine_urma_owned_rows(first_row, push.valid_m, comm::kSmallBsDisjointMemCores);
+                    if (owned_rows > 0) {
+                        const uint32_t perm_stride = comm::combine_urma_perm_stride(owned_rows);
+                        uint32_t perm_idx = comm::combine_urma_perm_start(rank_idx, pool_block_idx, owned_rows);
+                        for (uint32_t k = 0; k < owned_rows; ++ k) {
+                            const uint32_t row_ord = perm_idx;
+                            perm_idx += perm_stride;
+                            if (perm_idx >= owned_rows)
+                                perm_idx -= owned_rows;
+                            const uint32_t m_idx_in_block = first_row + row_ord * comm::kSmallBsDisjointMemCores;
+                            const uint32_t combine_metadata = block_meta[m_idx_in_block];
+                            const uint32_t dst_rank_idx = combine_metadata >> 24;
+                            const bool has_peer = ((remote_peer_mask >> dst_rank_idx) & uint64_t{1}) != 0;
+                            if (not comm::combine_small_bs_route_to_mem(
+                                    has_peer, m_idx_in_block, pool_block_idx, small_bs_cross_mem_n19))
+                                continue;
+                            const uint32_t stage_idx = push.stage_idx;
+                            if (++ push.stage_idx == kDisjointMemPushStages)
+                                push.stage_idx = 0;
+                            const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
+                            const auto src = src_block + m_idx_in_block * kConfig.hidden;
+
+                            if constexpr (kTimer)
+                                if (combine_rows++ == 0)
+                                    combine_start = asc_get_system_cycle();
+                            asc_lock(PIPE_MTE2, stage_idx);
+                            copy_gm_to_ub(ub_push_token[stage_idx], src,
+                                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                            asc_unlock(PIPE_MTE2, stage_idx);
+
+                            const auto dst = layout::SymBuffer::map(
+                                kWorkspace.combine_input.get_ptr(buffer, active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
+                                dst_rank_idx, ub_offsets.ptr());
+
+                            asc_lock(PIPE_MTE3, stage_idx);
+                            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
+                                          kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                            asc_unlock(PIPE_MTE3, stage_idx);
+                        }
+                    }
+                    if constexpr (kTimer) {
+                        if (combine_rows != 0) {
+                            timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, combine_rows,
+                                           0, v4_mixed ? v4_pass : 0);
+                            combine_rows = 0;
+                        }
+                    }
+                }
+            }
+
+            push.m_idx_in_block = core_idx;
+            ++ push.pool_block_idx;
+
+            const bool is_window_end = num_routed_m_blocks > kConfig.get_num_ring_blocks() and
+                push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
+                    buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks);
+            if (is_disjoint_urma_core and not is_window_end and jetty.num_written_wqes >= overlap_rows and
+                push.pool_block_idx < push_limit and
+                not comm::is_block_ready<kWorkspace>(
+                    buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
+                    kConfig.get_num_linear2_n_blocks())) {
+                submit_urma(false);
+            }
+            if (is_window_end) {
+                if (is_disjoint_urma_core) {
+                    submit_urma(true);
+                    retire_urma();
+                }
+                publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
+            }
+            return;
+        }
         // Burst all owned rows of the ready block into URMA WQEs with rank-staggered peer ordering,
         // and defer any self-rank local MTE2/MTE3 copies until remote WQEs are queued/submitted.
         const uint32_t first_row = push.m_idx_in_block;
@@ -2570,7 +2766,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (not progressed) {
 #if DEEP_GEMM_COMBINE_URMA
                 // Finish async warm-cache Jetty init during the first idle poll for free.
-                if (not jetty_ready) {
+                if (not is_disjoint_mem_core and not jetty_ready) {
                     ensure_jetty_ready();
                     return false;
                 }
@@ -2595,6 +2791,27 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
 #if DEEP_GEMM_COMBINE_URMA
+    if (is_disjoint_mem_core) {
+        asc_store_dev(urma_rows + core_idx, int32_t{0});
+        // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
+        while (epi.phase != sched::BlockPhase::kDone and
+               asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms)
+            advance_epilogue(true);
+        if (epi.phase == sched::BlockPhase::kNone)
+            advance_epilogue(true);
+        const auto drain_trace = timer.begin(AIV_COMBINE_MTE_DRAIN);
+        notify<PIPE_MTE3, PIPE_S>(kCommDone);
+        wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        timer.finish(AIV_COMBINE_MTE_DRAIN, drain_trace);
+        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
+            while (epi.phase != sched::BlockPhase::kDone and
+                   (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
+                advance_epilogue(true);
+            return epi.phase == sched::BlockPhase::kDone;
+        });
+        asc_sync_data_barrier(DSB_DDR);
+        return;
+    }
     ensure_jetty_ready();
     const bool mte3_drained = submit_urma(true);
     const uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head - num_nop_wqes;
