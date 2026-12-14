@@ -168,8 +168,57 @@ static void test_ub_meta_cache_and_reduce_heuristics() {
 
 static void test_pull_stages_budget() {
     assert(combine_urma_pull_stages(true, 3u, 4u, 190000u, 5280u, UBSizeBytes) == 4u);
+    assert(combine_urma_pull_stages(true, 3u, 8u, 190000u, 5280u, UBSizeBytes) == 8u);
     assert(combine_urma_pull_stages(false, 3u, 4u, 190000u, 5280u, UBSizeBytes) == 3u);
     assert(combine_urma_pull_stages(true, 3u, 4u, UBSizeBytes - 1024u, 5280u, UBSizeBytes) == 3u);
+    assert(combine_urma_pull_stages(true, 3u, 8u, UBSizeBytes - 10000u, 5280u, UBSizeBytes) == 3u);
+}
+
+static void test_small_bs_speculative_and_inplace_hybrid() {
+    // BS <= 32 restores streaming-first speculative reduce; BS64/128 stay tail-probe by default.
+    assert(combine_sentinel_start_speculative(1u, 3u, 32u, 32u));
+    assert(!combine_sentinel_start_speculative(1u, 3u, 64u, 32u));
+    assert(!combine_sentinel_start_speculative(2u, 3u, 128u, 32u));
+    assert(combine_sentinel_start_speculative(4u, 3u, 256u, 32u));
+    assert(!combine_sentinel_start_speculative(1u, 0u, 32u, 32u));
+
+    // Default in-place hybrid only activates on EP32/64 for 32 < BS <= 64 (~40% total MEM).
+    assert(combine_small_bs_inplace_cross_mem_n19(32u, 64u) == 0u);
+    assert(combine_small_bs_inplace_cross_mem_n19(64u, 64u) == 6u);
+    assert(combine_small_bs_inplace_cross_mem_n19(64u, 32u) == 6u);
+    assert(combine_small_bs_inplace_cross_mem_n19(64u, 16u) == 0u);
+    assert(combine_small_bs_inplace_cross_mem_n19(128u, 64u) == 0u);
+    assert(combine_small_bs_inplace_cross_mem_n19(256u, 64u) == 0u);
+
+    // Exhaustive 32-core in-place URMA/MEM bijection and BS64 ratio verification.
+    uint32_t bs64_total = 0, bs64_mem = 0;
+    for (uint32_t blk = 0; blk < 6; ++blk) {
+        std::vector<uint32_t> visited(64u, 0);
+        for (uint32_t core = 0; core < kNumAICores; ++core) {
+            const uint32_t owned = combine_urma_owned_rows(core, 64u, kNumAICores);
+            uint32_t local_mask = 0;
+            for (uint32_t row_ord = 0; row_ord < owned; ++row_ord) {
+                const uint32_t row = core + row_ord * kNumAICores;
+                const uint32_t dst_rank = (row + blk * 17u) % 64u;
+                const bool has_peer = (dst_rank / 8u) != 0u;
+                ++bs64_total;
+                if (combine_small_bs_route_to_mem(has_peer, row, blk, 6u)) {
+                    local_mask |= 1u << row_ord;
+                    ++bs64_mem;
+                } else {
+                    ++visited[row];
+                }
+            }
+            for (uint32_t m = local_mask; m != 0; m &= m - 1u) {
+                const uint32_t row_ord = static_cast<uint32_t>(__builtin_ctz(m));
+                ++visited[core + row_ord * kNumAICores];
+            }
+        }
+        for (uint32_t v : visited)
+            assert(v == 1u);
+    }
+    const double frac = static_cast<double>(bs64_mem) / static_cast<double>(bs64_total);
+    assert(frac >= 0.37 && frac <= 0.44);
 }
 
 int main() {
@@ -179,5 +228,6 @@ int main() {
     test_dispatch_stagger_preserves_urma_lane_balance();
     test_ub_meta_cache_and_reduce_heuristics();
     test_pull_stages_budget();
+    test_small_bs_speculative_and_inplace_hybrid();
     return 0;
 }

@@ -315,11 +315,21 @@ def rank_worker(local_rank, run, package, out):
                      f"Rank {rank}: MTE/URMA BF16 mismatch or nonfinite output")
                 need(counts == expected_counts == [bs] * local_experts,
                      f"Rank {rank}: expert counts {counts}, MTE counts {expected_counts}")
-                need(expected_rows > 0 and min(rows_by_owner) >= 0 and sum(rows_by_owner) == expected_rows,
-                     f"Rank {rank}: CTP owner rows {rows_by_owner}, expected {expected_rows}")
+                cross_mem_env = int(os.environ.get("DG_INPLACE_HYBRID_CROSS_MEM_N19", "-1"))
+                cross_mem_n19 = (6 if 32 < bs <= 64 else 0) if cross_mem_env < 0 else cross_mem_env
+                hybrid_offload = bs <= 64 and cross_mem_n19 > 0
+                total_urma_rows = sum(rows_by_owner)
+                if hybrid_offload:
+                    need(expected_rows > 0 and min(rows_by_owner) >= 0 and
+                         (cross_mem_n19 >= 19 or total_urma_rows > 0) and total_urma_rows <= expected_rows,
+                         f"Rank {rank}: hybrid CTP owner rows {rows_by_owner}, expected <= {expected_rows}")
+                else:
+                    need(expected_rows > 0 and min(rows_by_owner) >= 0 and total_urma_rows == expected_rows,
+                         f"Rank {rank}: CTP owner rows {rows_by_owner}, expected {expected_rows}")
                 save(dest / f"rank{rank:04d}_validation.json",
                      dict(rank=rank, bf16_equal=True, expert_counts=counts, mte_expert_counts=expected_counts,
-                          ctp_rows=rows_by_owner, expected_ctp_rows=expected_rows, ctp_bytes=expected_rows * ROW_BYTES))
+                          ctp_rows=rows_by_owner, expected_ctp_rows=expected_rows,
+                          ctp_bytes=total_urma_rows * ROW_BYTES, inplace_cross_mem_n19=cross_mem_n19 if hybrid_offload else 0))
                 dist.barrier()
                 for _ in range(WARMUP):
                     case.run_fused(low_latency=True)

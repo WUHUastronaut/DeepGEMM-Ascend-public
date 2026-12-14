@@ -470,6 +470,42 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
     asc_storealign_1st(status, sentinel_max0, static_cast<int32_t>(status_idx));
 }
 
+// Finish a pre-reduced FP32 routed sum by adding the shared BF16 row in identical FP32 accumulation order.
+template <typename rmsnorm_type>
+__simd_vf__ inline void vf_add_shared_fp32_to_bf16(__ubuf__ float* routed_sum, __ubuf__ bfloat16_t* shared_row,
+                                                   __ubuf__ rmsnorm_type* output, uint32_t num_channels) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
+    auto sum_ptr = routed_sum;
+    auto shared_ptr = shared_row;
+    auto output_ptr = output;
+    for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector) {
+        vector_float sum0, sum1, sh0, sh1;
+        vector_bfloat16_t shared_val;
+        asc_loadalign_postupdate(sum0, sum_ptr, kNumChannelsPerVector / 2);
+        asc_loadalign_postupdate(sum1, sum_ptr, kNumChannelsPerVector / 2);
+        asc_loadalign_postupdate(shared_val, shared_ptr, kNumChannelsPerVector);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sh0),
+                  reinterpret_cast<vector_bfloat16_t&>(sh1), zero_bf16, shared_val);
+        asc_add(sum0, sum0, sh0, mask_b32);
+        asc_add(sum1, sum1, sh1, mask_b32);
+        if constexpr (std::is_same_v<rmsnorm_type, bfloat16_t>) {
+            vector_bfloat16_t output0, output1;
+            asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
+            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
+            output_ptr += kNumChannelsPerVector / 2;
+            asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
+            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
+            output_ptr += kNumChannelsPerVector / 2;
+        } else {
+            asc_storealign_postupdate(output_ptr, sum0, kNumChannelsPerVector / 2, mask_b32);
+            asc_storealign_postupdate(output_ptr, sum1, kNumChannelsPerVector / 2, mask_b32);
+        }
+    }
+}
+
 // Combine BF16 inputs in their fixed route order; input stride is num_channels
 template <bool kRMSNorm, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
