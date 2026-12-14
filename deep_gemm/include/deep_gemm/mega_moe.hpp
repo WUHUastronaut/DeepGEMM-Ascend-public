@@ -6,7 +6,7 @@
 #define DEEP_GEMM_SMALL_BS_HYBRID 1
 #endif
 #ifndef DEEP_GEMM_SMALL_BS_CROSS_MEM_N19
-#define DEEP_GEMM_SMALL_BS_CROSS_MEM_N19 0
+#define DEEP_GEMM_SMALL_BS_CROSS_MEM_N19 -1
 #endif
 
 #include <deep_gemm/ascend.hpp>

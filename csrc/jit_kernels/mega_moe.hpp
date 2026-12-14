@@ -42,9 +42,13 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                                       args.urma_channels != nullptr and args.urma_rows != nullptr),
                    "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    const int small_bs_hybrid = is_low_latency ? deep_jit::get_env<int>("DG_SMALL_BS_HYBRID", 1) : 0;
+    const int small_bs_cross_mem_n19 = is_low_latency ? deep_jit::get_env<int>("DG_SMALL_BS_CROSS_MEM_N19", -1) : 0;
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_SMALL_BS_HYBRID {}
+#define DEEP_GEMM_SMALL_BS_CROSS_MEM_N19 {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -52,7 +56,7 @@ static void __instantiate() {{
 }}
 
 )",
-        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0,
+        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0, small_bs_hybrid ? 1 : 0, small_bs_cross_mem_n19,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

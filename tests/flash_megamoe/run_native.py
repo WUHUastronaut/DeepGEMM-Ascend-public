@@ -164,9 +164,19 @@ def main():
     dist.all_reduce(counts, group=cpu_group)
     issued = buf._combine_urma_rows.cpu()
     expected = int(counts[rank])
-    if (issued < 0).any() or int(issued.sum()) != expected:
-        raise RuntimeError(f"rank {rank}: expected {expected} URMA V0 rows, got {issued.tolist()}")
-    metrics.update(combine="URMA_V0", urma_rows=int(issued.sum()), expected_urma_rows=expected)
+    hybrid_on = int(os.environ.get("DG_SMALL_BS_HYBRID", "1")) != 0
+    cross_mem_env = int(os.environ.get("DG_SMALL_BS_CROSS_MEM_N19", "-1"))
+    cross_mem_n19 = (0 if ep < 32 else (10 if bs <= 32 else (6 if bs <= 64 else 0))) if cross_mem_env < 0 else cross_mem_env
+    hybrid_offload = hybrid_on and bs <= 128 and cross_mem_n19 > 0
+    issued_sum = int(issued.sum())
+    if (issued < 0).any() or (
+        (issued_sum > expected or (expected > 0 and cross_mem_n19 < 19 and issued_sum == 0))
+        if hybrid_offload else (issued_sum != expected)
+    ):
+        raise RuntimeError(f"rank {rank}: expected {expected} URMA V0 rows (hybrid_cross_mem_n19={cross_mem_n19}), got {issued.tolist()}")
+    metrics.update(combine="URMA_V0_HYBRID" if hybrid_offload else "URMA_V0",
+                   urma_rows=issued_sum, expected_urma_rows=expected,
+                   hybrid_cross_mem_n19=cross_mem_n19 if hybrid_offload else 0)
     raw_timer = timer.cpu().numpy().reshape(-1)
     # Save the entire native timer losslessly. The fixed-capacity trace is mostly unused.
     import gzip
