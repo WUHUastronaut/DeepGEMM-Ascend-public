@@ -1747,9 +1747,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     uint32_t initial_urma_head = 0;
     bool jetty_ready = false;
     uint64_t remote_peer_mask = 0;
-#else
-    notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
-#endif
     uint32_t num_nop_wqes = 0;
     bool has_unsignaled = false;
     uint32_t send_trace = MAX_DYNAMIC_ITER;
@@ -1800,6 +1797,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         timer.finish(AIV_COMBINE_URMA_SEND, send_trace);
         return mte3_drained;
     };
+#else
+    notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 #endif
 
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
