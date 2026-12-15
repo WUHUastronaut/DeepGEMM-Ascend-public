@@ -29,6 +29,28 @@ constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
 constexpr uint32_t kDispatchChunkRows = 16;
+
+// EP64 LL, M256, I2304: two routed blocks consume 4 rows per source each.
+// Reserve only the beginning of the first nonempty packet of each peer.
+constexpr uint32_t kWarmRows = 2 * (BLOCK_M / 64);
+static_assert(kWarmRows == 8 && kWarmRows < kDispatchChunkRows);
+__aicore__ constexpr uint32_t dispatch_prefix_rows(uint32_t packet_prefix, uint32_t total) {
+    return packet_prefix ? 0 : (total < kWarmRows ? total : kWarmRows);
+}
+__aicore__ constexpr bool dispatch_warm_slot(uint32_t packet_prefix, uint32_t slot) {
+    return packet_prefix == 0 && slot < kWarmRows;
+}
+__aicore__ constexpr uint32_t dispatch_packet_rows(uint32_t first, uint32_t total) {
+    const uint32_t room = kDispatchChunkRows - first % kDispatchChunkRows;
+    return total - first < room ? total - first : room;
+}
+// In the SO variant the first eight slots of packet zero always belong to
+// MTE, even if the identity of the first nonempty expert changes next round.
+__aicore__ constexpr uint32_t dispatch_bulk_offset(uint32_t packet, uint32_t slot,
+                                                  uint32_t stride, uint32_t row_bytes) {
+    const uint32_t prefix = packet == 0 ? kWarmRows : 0;
+    return prefix * stride + (slot - prefix) * row_bytes;
+}
 constexpr uint32_t kDispatchRowsMask = (1u << 24) - 1;
 __aicore__ constexpr uint32_t dispatch_send_lanes(uint32_t ranks, bool consumer_order) {
     return consumer_order and ranks < kNumAICores ? kNumAICores / ranks : 1;

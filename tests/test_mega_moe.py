@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing
 
 import deep_gemm
-from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
+from deep_gemm.mega.pod_union_policy import PodUnionFlashPolicy, select_pod_union_flash_policy
 from deep_gemm.mega.timer import allocate_timer, export_trace
 from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
@@ -373,6 +373,10 @@ def test(local_rank, args):
 
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
+        if args.dispatch_variant:
+            if (num_ranks, args.num_processes) != (64, 8):
+                raise ValueError('Dispatch variants require eight hosts with eight ranks each')
+            return PodUnionFlashPolicy(True, None)
         return select_pod_union_flash_policy(
             tokens, ep=num_ranks, local_ranks=args.num_processes, hidden=hidden,
             intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
@@ -383,7 +387,7 @@ def test(local_rank, args):
         capacity = max(tokens, 1) if capacity is None else capacity
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
             num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared,
-            5 if policies[config].union_sync == 'v5' else 0)[0]
+            5 if policies[config].union_sync == 'v5' else 0, bool(args.dispatch_variant))[0]
         return num_bytes, capacity, experts, topk, shared
 
     policies = {config: select_policy(config) for config in args.configs}
@@ -398,7 +402,8 @@ def test(local_rank, args):
         base = deep_gemm.SymmBuffer(
             group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
             num_shared_experts=shared, union_sync=union_sync,
-            union_port_ids=rank_hosts if union_sync else None)
+            union_port_ids=rank_hosts if union_sync else None,
+            dispatch_urma_write=bool(args.dispatch_variant))
         if any(policies[config].combine_urma for config in layout_configs):
             base.prepare_combine_urma(rank_hosts)
         bases[union_sync] = base
@@ -455,7 +460,8 @@ def test(local_rank, args):
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 prepare(case_config)
                 if local_rank == 0:
-                    print(f'{config} | Combine={policies[case_config].backend} | ', end='', flush=True)
+                    variant = f' | Dispatch={args.dispatch_variant}' if args.dispatch_variant else ''
+                    print(f'{config} | Combine={policies[case_config].backend}{variant} | ', end='', flush=True)
                 if not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
@@ -562,7 +568,17 @@ if __name__ == '__main__':
                         help='enable device timer for every fused profiling sample; --timer-dir alone only exports a trace')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--dispatch-variant', choices=('baseline', 'inline', 'so'),
+                        help='EP64 fused URMA LL V0: original schedule or two-phase inline/SO')
     args = parser.parse_args()
+    if args.dispatch_variant:
+        if args.combine_policy != 'auto' or args.low_latency == '0':
+            parser.error('--dispatch-variant requires URMA Combine and low latency')
+        if (args.hidden, args.intermediate_hidden, args.num_experts, args.num_topk) != ([5120], [2304], [384], [6]) or any(
+                128 <= n <= 512 for n in args.num_tokens):
+            parser.error('use H5120, I2304, E384, top6 and unpacked sizes such as BS1024')
+        args.low_latency = '1'
+        os.environ['DG_DISPATCH_VARIANT'] = args.dispatch_variant
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     if args.profile_timer and args.skip_prof:

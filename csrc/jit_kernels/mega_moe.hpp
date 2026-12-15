@@ -2,6 +2,8 @@
 
 #include <torch/types.h>
 #include <functional>
+#include <cstdlib>
+#include <string_view>
 
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/mega_moe_timer.hpp>
@@ -46,7 +48,25 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    // A single process must keep the same protocol across buffer leases/views.
+    static const int dispatch_variant = [] {
+        const char* value = std::getenv("DG_DISPATCH_VARIANT");
+        const std::string_view mode = value ? value : "baseline";
+        DJ_HOST_ASSERT(mode == "baseline" || mode == "inline" || mode == "so",
+                       "DG_DISPATCH_VARIANT must be baseline, inline or so");
+        return mode == "so" ? 2 : mode == "inline" ? 1 : 0;
+    }();
+    if (dispatch_variant != 0) {
+        DJ_HOST_ASSERT(workspace.dispatch_urma_write && args.urma_channels && is_low_latency &&
+                       config.pod_union_sync == mega_moe::layout::PodUnionSync::kOff &&
+                       config.num_ranks == 64 && config.num_experts == 384 && config.num_topk == 6 &&
+                       config.hidden == 5120 && config.intermediate_hidden == 2304 &&
+                       workspace.dispatch_storage.hidden == config.hidden &&
+                       mega_moe::layout::return_batch_width(args.num_tokens) == 1,
+                       "Two-phase Dispatch requires EP64 E384 K6 H5120 I2304, URMA LL V0, unpacked Combine");
+    }
     const auto code = std::format(R"(
+#define DEEP_GEMM_DISPATCH_VARIANT {}
 #define DEEP_GEMM_COMBINE_URMA {}
 #define DEEP_GEMM_PACKED_COMBINE {}
 #include <deep_gemm/mega_moe.hpp>
@@ -56,6 +76,7 @@ static void __instantiate() {{
 }}
 
 )",
+        dispatch_variant,
         args.urma_channels != nullptr ? 1 : 0,
         args.urma_channels && mega_moe::layout::return_batch_width(args.num_tokens) > 1 ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
