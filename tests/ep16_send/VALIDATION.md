@@ -178,3 +178,25 @@ Hybrid的URMA约16.10–16.71 μs，没有MEM的4/25 μs两组现象。因此当
 ACL_RT_IPC_MEM_ATTR_ACCESS_LINK_UB_MULTI_PORT_PATH。它控制内存映射访问属性，
 与HCCL channel endpoint选择不同。DeepGEMM的HCCL远端映射不能直接套用该IPC开关。
 现阶段仅作为下一项实验假设，尚未证明能改善此用例；未引入TileXR源码。
+
+
+## 原生IPC访问属性的否定结果
+
+后续使用相同HCCL allocation和单worker搬运代码，分别经现有HCCL映射、
+ACL默认IPC映射、ACL指定UB_MULTI_PORT_PATH的IPC映射访问接收区。
+只在独立诊断副本中替换远端offset，未修改主benchmark通信后端，也未引入TileXR源码。
+
+| 路径 | 单发送者到Rank8 P50 μs | 单发送者到Rank12 P50 μs | 8发送者到Rank12 P50 μs |
+| --- | ---: | ---: | ---: |
+| 原HCCL映射 | 4.6175 | 25.4870 | 25.6200 |
+| 默认IPC映射 | 5.0575 | 25.6905 | 未完成 |
+| IPC多端口属性 | 4.9355 | 28.6105 | 25.9080 |
+
+每格对应3轮预热、10轮采样，已完成项通过payload检查。默认IPC未完成的第四项遇到
+TileXR校准超时-5，首次run整体NOT_PASS。多端口项在新进程中以15秒校时超时重新运行，
+4项测量完成、16rank均写出summary，但随后两台进程退出1，故第二次run也整体NOT_PASS。
+两次收尾均确认本任务残留0；不能用测量项的PASS替代完整进程退出检查。
+
+这些数据不支持用默认IPC映射或多端口访问属性修复当前快慢分组，亦不证明实际端口选择。
+详细run ID与状态保存在[IPC对照摘要](results/2026-12-15-ipc-path-negative.json)。
+当前未将该实验实现纳入生产通信后端。

@@ -1,0 +1,114 @@
+{
+  "base_revision": "45eeffdc144a182250ca12b277b474cebe62fed2",
+  "experiment": "same single HCCL MEM worker and allocation, native ACL IPC aliases for two comparison modes",
+  "tilexr_source_imported": false,
+  "bytes_per_sender": 61440,
+  "samples": 10,
+  "mode_status": {
+    "hccl": "4 measurement cases completed in run v1",
+    "ipc_default": "3 of 4 measurement cases completed; subsequent TileXR calibration timeout -5",
+    "ipc_multi_port": "4 measurement cases completed in run v2; subsequent process exit 1"
+  },
+  "runs": {
+    "v1": {
+      "run_id": "ep16-4abdd6b8-ipcpath-run-v1",
+      "status": "NOT_PASS",
+      "process_exit": [
+        1,
+        1
+      ],
+      "owned_remaining": [
+        0,
+        0
+      ],
+      "clock_timeout_ms": 5000
+    },
+    "v2": {
+      "run_id": "ep16-4abdd6b8-ipcpath-run-v2",
+      "status": "NOT_PASS",
+      "process_exit": [
+        1,
+        1
+      ],
+      "owned_remaining": [
+        0,
+        0
+      ],
+      "clock_timeout_ms": 15000
+    }
+  },
+  "conclusions": [
+    "Default IPC mapping did not eliminate destination latency difference",
+    "Requesting ACL_RT_IPC_MEM_ATTR_ACCESS_LINK_UB_MULTI_PORT_PATH did not eliminate destination latency difference",
+    "Physical port usage was not measured",
+    "Neither complete run passed its process-exit checks"
+  ],
+  "rows": [
+    {
+      "mode": "hccl",
+      "peer": 8,
+      "senders": 1,
+      "p50_us": 4.6175
+    },
+    {
+      "mode": "hccl",
+      "peer": 12,
+      "senders": 1,
+      "p50_us": 25.487
+    },
+    {
+      "mode": "hccl",
+      "peer": 8,
+      "senders": 8,
+      "p50_us": 4.862
+    },
+    {
+      "mode": "hccl",
+      "peer": 12,
+      "senders": 8,
+      "p50_us": 25.62
+    },
+    {
+      "mode": "ipc_default",
+      "peer": 8,
+      "senders": 1,
+      "p50_us": 5.0575
+    },
+    {
+      "mode": "ipc_default",
+      "peer": 12,
+      "senders": 1,
+      "p50_us": 25.6905
+    },
+    {
+      "mode": "ipc_default",
+      "peer": 8,
+      "senders": 8,
+      "p50_us": 5.06
+    },
+    {
+      "mode": "ipc_multi_port",
+      "peer": 8,
+      "senders": 1,
+      "p50_us": 4.9355
+    },
+    {
+      "mode": "ipc_multi_port",
+      "peer": 12,
+      "senders": 1,
+      "p50_us": 28.6105
+    },
+    {
+      "mode": "ipc_multi_port",
+      "peer": 8,
+      "senders": 8,
+      "p50_us": 8.677
+    },
+    {
+      "mode": "ipc_multi_port",
+      "peer": 12,
+      "senders": 8,
+      "p50_us": 25.908
+    }
+  ]
+}
