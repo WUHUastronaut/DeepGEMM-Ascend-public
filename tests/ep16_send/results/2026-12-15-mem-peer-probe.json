@@ -1,0 +1,58 @@
+{
+  "run_id": "ep16-4abdd6b8-memprobe-run-v1",
+  "base_revision": "45eeffdc144a182250ca12b277b474cebe62fed2",
+  "diagnostic_script_commit": "c76390244bf05b2d8ef45010d43ebbff5f7e468f",
+  "overlay_header_sha256": "eec1013920b71264fea03c252593fdcfc1c3232363beaaca9f12ffb968fb3110",
+  "overlay_runner_sha256": "935197d9c1182889e13e0ed09403b4c0c0291ddd439382309cca03b024b97d67",
+  "overlay": "isolated copy; only worker0 sends; control specifies peer and active sender count",
+  "active_source_ranks": "rank0 for one sender; rank0..7 for eight senders",
+  "bytes_per_sender": 61440,
+  "warmups": 3,
+  "samples": 10,
+  "clock_backend": "tilexr",
+  "status": "PASS",
+  "owned_remaining": [
+    0,
+    0
+  ],
+  "performance_contended_flag": true,
+  "cases": [
+    {
+      "peer": 8,
+      "senders": 1,
+      "p50_us": 4.484,
+      "min_us": 4.426,
+      "max_us": 4.745
+    },
+    {
+      "peer": 12,
+      "senders": 1,
+      "p50_us": 25.6015,
+      "min_us": 25.354,
+      "max_us": 25.813
+    },
+    {
+      "peer": 8,
+      "senders": 8,
+      "p50_us": 4.8145,
+      "min_us": 4.576,
+      "max_us": 4.907
+    },
+    {
+      "peer": 12,
+      "senders": 8,
+      "p50_us": 25.7025,
+      "min_us": 25.234,
+      "max_us": 26.147
+    }
+  ],
+  "conclusions": [
+    "slow destination remains slow with one sender and one active worker",
+    "incast is not required for observed slow destination latency",
+    "topology port grouping correlates with destination grouping; physical cause remains unproven"
+  ],
+  "raw_roots": [
+    "/dev/shm/ep16-memprobe-4abdd6b8-v1-node0/memprobe-run-v1",
+    "/dev/shm/ep16-memprobe-4abdd6b8-v1-node1/memprobe-run-v1"
+  ]
+}
