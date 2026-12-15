@@ -143,30 +143,6 @@ private:
                 comm, layer, rank_idx, peer_rank_idx, &memory_handle));
         }
 
-        // Each rank resolves its own physical endpoint. The peer's die/port
-        // assignment can differ, so exchange the selected endpoints before
-        // asking HCCL to import peer memory.
-        std::vector<EndpointDesc> local_endpoints(num_ranks);
-        for (const auto& descriptor : descriptors)
-            local_endpoints[descriptor.remoteRank] = descriptor.localEndpoint;
-        const size_t local_bytes = num_ranks * sizeof(EndpointDesc);
-        const size_t all_bytes = num_ranks * local_bytes;
-        void* endpoint_exchange = nullptr;
-        DJ_ACL_CHECK(aclrtMalloc(&endpoint_exchange, all_bytes + local_bytes, ACL_MEM_MALLOC_NORMAL_ONLY));
-        auto* send_endpoints = static_cast<uint8_t*>(endpoint_exchange) + all_bytes;
-        DJ_ACL_CHECK(aclrtMemcpy(send_endpoints, local_bytes, local_endpoints.data(), local_bytes,
-                                ACL_MEMCPY_HOST_TO_DEVICE));
-        const auto stream = c10_npu::getCurrentNPUStream();
-        DG_HCCL_CHECK(HcclAllGather(send_endpoints, endpoint_exchange, local_bytes, HCCL_DATA_TYPE_UINT8,
-                                   comm, stream));
-        DJ_ACL_CHECK(aclrtSynchronizeStream(stream));
-        std::vector<EndpointDesc> all_endpoints(num_ranks * num_ranks);
-        DJ_ACL_CHECK(aclrtMemcpy(all_endpoints.data(), all_bytes, endpoint_exchange, all_bytes,
-                                ACL_MEMCPY_DEVICE_TO_HOST));
-        DJ_ACL_CHECK(aclrtFree(endpoint_exchange));
-        for (auto& descriptor : descriptors)
-            descriptor.remoteEndpoint = all_endpoints[descriptor.remoteRank * num_ranks + rank_idx];
-
         std::vector<ChannelHandle> channels(descriptors.size(), 0);
         DG_HCCL_CHECK(HcclChannelAcquire(
             comm,
@@ -218,24 +194,11 @@ private:
         DG_HCCL_CHECK(HcclRankGraphGetLinks(
             comm, layer, rank_idx, peer_rank_idx, &links, &num_links));
 
-        const CommLink* selected = nullptr;
-        EndpointAttrBwCoeff selected_width = 0;
         for (uint32_t link_idx = 0; link_idx < num_links; ++link_idx) {
             const auto& link = links[link_idx];
             if (link.linkAttr.linkProtocol != COMM_PROTOCOL_UB_MEM)
                 continue;
-            EndpointAttrBwCoeff width = 0;
-            const auto result = HcclRankGraphGetEndpointInfo(
-                comm, rank_idx, &link.srcEndpointDesc, ENDPOINT_ATTR_BW_COEFF, sizeof(width), &width);
-            // Keep the first matching endpoint if this runtime cannot report
-            // widths. A valid higher-width local endpoint takes precedence.
-            if (selected == nullptr or (result == HCCL_SUCCESS and width > selected_width)) {
-                selected = &link;
-                selected_width = result == HCCL_SUCCESS ? width : 0;
-            }
-        }
-        if (selected != nullptr) {
-            const auto& link = *selected;
+
             HcclChannelDesc descriptor;
             DG_HCCL_CHECK(HcclChannelDescInit(&descriptor, 1));
             descriptor.remoteRank = peer_rank_idx;
