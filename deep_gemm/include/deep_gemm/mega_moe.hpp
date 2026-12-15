@@ -2,6 +2,9 @@
 #ifndef DEEP_GEMM_NATIVE_A4
 #define DEEP_GEMM_NATIVE_A4 0
 #endif
+#ifndef DEEP_GEMM_COMBINE_SLICE_MAX_TOKENS
+#define DEEP_GEMM_COMBINE_SLICE_MAX_TOKENS 0
+#endif
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/combine_urma.hpp>
@@ -1710,6 +1713,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     uint32_t initial_urma_head = 0;
     bool jetty_ready = false;
     uint32_t num_nop_wqes = 0;
+    uint32_t num_extra_slice_wqes = 0;
     bool has_unsignaled = false;
     uint32_t send_trace = MAX_DYNAMIC_ITER;
     const auto ensure_jetty_ready = [&]() __aicore__ {
@@ -1776,7 +1780,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
         const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
-        if (stage == layout::kLinear2Ready) {
+        if (stage == layout::kLinear2Ready or (not DEEP_GEMM_NATIVE_A4 and stage == layout::kLinear1SecondReady)) {
             asc_atomic_add(progress, uint32_t{1});
             return;
         }
@@ -2188,6 +2192,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
         } else if (not is_shared) {
             publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx);
+#if DEEP_GEMM_COMBINE_URMA
+            if constexpr (DEEP_GEMM_COMBINE_SLICE_MAX_TOKENS > 0 and not DEEP_GEMM_NATIVE_A4 and kLowLatency and kSentinel) {
+                constexpr uint32_t kLocalN = kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains;
+                constexpr uint32_t kPrefixLocalN = comm::combine_slice_prefix_local_n(kLocalN);
+                if constexpr (kPrefixLocalN > 0) {
+                    if (comm::combine_slice_block_is_cross_wave(pool_block_idx, kLocalN, kPrefixLocalN, kNumAICoresPerDomain) and
+                        (epi.task_idx % num_n_blocks) % kLocalN < kPrefixLocalN)
+                        publish_block_progress(layout::kLinear1SecondReady, num_shared_m_blocks + pool_block_idx);
+                }
+            }
+#endif
         } else {
             const uint32_t local_n = num_n_blocks / kNumLocalityDomains;
             const uint32_t local_task_idx = pool_block_idx * local_n + (epi.task_idx % num_n_blocks) % local_n;
@@ -2204,6 +2219,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t pool_block_idx = 0;
         uint32_t m_idx_in_block;
         uint32_t valid_m;
+        bool prefix_sent = false;
     };
     CombinePushState push{.expert = {.rank_idx = rank_idx}, .m_idx_in_block = core_idx};
 
@@ -2211,22 +2227,39 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto advance_combine_push = [&](uint32_t push_limit) __aicore__ {
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
-        if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
-                buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
-                kConfig.get_num_linear2_n_blocks())) {
+        const bool full_block_ready = push.m_idx_in_block != core_idx or comm::is_block_ready<kWorkspace>(
+            buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
+            kConfig.get_num_linear2_n_blocks());
 #if DEEP_GEMM_COMBINE_URMA
-            // 等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
-            if (jetty_ready and jetty.num_written_wqes >= overlap_rows)
-                submit_urma();
-#endif
-            return;
+        constexpr uint32_t kLinear2LocalN = kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains;
+        constexpr uint32_t kSlicePrefixLocalN = comm::combine_slice_prefix_local_n(kLinear2LocalN);
+        const bool slice_enabled = comm::combine_urma_slice_enabled(
+            static_cast<uint32_t>(DEEP_GEMM_COMBINE_SLICE_MAX_TOKENS), kLowLatency, kSentinel,
+            DEEP_GEMM_NATIVE_A4 != 0, kConfig.pod_union_sync == layout::PodUnionSync::kOff,
+            kConfig.num_ranks, kLinear2LocalN, num_tokens);
+        bool send_prefix_only = false;
+        if (not full_block_ready) {
+            if (slice_enabled and not push.prefix_sent and
+                comm::combine_slice_block_is_cross_wave(
+                    push.pool_block_idx, kLinear2LocalN, kSlicePrefixLocalN, kNumAICoresPerDomain) and
+                comm::is_block_ready<kWorkspace>(buffer, layout::kLinear1SecondReady,
+                    num_shared_m_blocks + push.pool_block_idx, kNumLocalityDomains * kSlicePrefixLocalN)) {
+                send_prefix_only = true;
+            } else {
+                // 等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
+                if (jetty_ready and jetty.num_written_wqes >= overlap_rows)
+                    submit_urma();
+                return;
+            }
         }
-#if DEEP_GEMM_COMBINE_URMA
         ensure_jetty_ready();
+#else
+        if (not full_block_ready)
+            return;
 #endif
 
         const uint32_t pool_block_idx = push.pool_block_idx;
-        if (push.m_idx_in_block == core_idx) {
+        if (push.m_idx_in_block == core_idx and not push.prefix_sent) {
             uint32_t expert_m_begin;
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx, &expert_m_begin);
             if (kConfig.pod_union_fixed_m and not lag_enabled) {
@@ -2246,12 +2279,32 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         };
 
 #if DEEP_GEMM_COMBINE_URMA
+        const auto enqueue_urma_slice = [&](uint32_t dst_rank_idx, uint64_t dst_offset,
+                                            __gm__ const void* src_ptr, uint32_t num_bytes) __aicore__ {
+            if (jetty.num_written_wqes == 0) {
+                if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
+                    jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
+                    submit_urma(true);
+                    retire_urma();
+                }
+                if constexpr (kTimer && kConfig.num_ranks > 1)
+                    send_trace = timer.begin(AIV_COMBINE_URMA_SEND);
+                jetty.begin_stage(jetty_state->head);
+            }
+            jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src_ptr, num_bytes);
+            if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
+                submit_urma(false);
+        };
         // Burst all owned rows of the ready block into URMA WQEs with rank-staggered peer ordering,
         // and defer any self-rank local MTE2/MTE3 copies until remote WQEs are queued/submitted.
         const uint32_t first_row = push.m_idx_in_block;
         const uint32_t owned_rows = comm::combine_urma_owned_rows(first_row, push.valid_m, kNumAICores);
         uint32_t local_row_mask = 0;
         if (owned_rows > 0) {
+            constexpr uint32_t kNBlockBytes = BLOCK_N * static_cast<uint32_t>(sizeof(bfloat16_t));
+            constexpr uint32_t kDomainBytes = kLinear2LocalN * kNBlockBytes;
+            constexpr uint32_t kPrefixBytes = kSlicePrefixLocalN * kNBlockBytes;
+            constexpr uint32_t kTailBytes = (kLinear2LocalN - kSlicePrefixLocalN) * kNBlockBytes;
             const uint32_t perm_stride = comm::combine_urma_perm_stride(owned_rows);
             uint32_t perm_idx = comm::combine_urma_perm_start(rank_idx, pool_block_idx, owned_rows);
             for (uint32_t k = 0; k < owned_rows; ++ k) {
@@ -2266,27 +2319,41 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     local_row_mask |= 1u << row_ord;
                     continue;
                 }
-                if (jetty.num_written_wqes == 0) {
-                    if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
-                        jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
-                        submit_urma(true);
-                        retire_urma();
-                    }
-                    if constexpr (kTimer && kConfig.num_ranks > 1)
-                        send_trace = timer.begin(AIV_COMBINE_URMA_SEND);
-                    jetty.begin_stage(jetty_state->head);
-                }
                 const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
-                const auto src = src_block + m_idx_in_block * kConfig.hidden;
-                const uint64_t dst_offset = kWorkspace.combine_input.offset +
+                const auto src = reinterpret_cast<__gm__ const uint8_t*>(src_block + m_idx_in_block * kConfig.hidden);
+                const uint64_t dst_row_offset = kWorkspace.combine_input.offset +
                     (active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden) * sizeof(bfloat16_t);
-                jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
-                                                  kConfig.hidden * sizeof(bfloat16_t));
-                if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
-                    submit_urma(false);
+                if (send_prefix_only) {
+                    // Wave 3 prefix: send completed [0, kPrefixBytes) in each locality domain (80% of row).
+                    #pragma unroll
+                    for (uint32_t d = 0; d < kNumLocalityDomains; ++d) {
+                        const uint32_t off = d * kDomainBytes;
+                        enqueue_urma_slice(dst_rank_idx, dst_row_offset + off, src + off, kPrefixBytes);
+                    }
+                    num_extra_slice_wqes += kNumLocalityDomains;
+                } else if (push.prefix_sent) {
+                    // Wave 4 tail: send remaining [kPrefixBytes, kDomainBytes) in each locality domain (20% of row).
+                    #pragma unroll
+                    for (uint32_t d = 0; d < kNumLocalityDomains; ++d) {
+                        const uint32_t off = d * kDomainBytes + kPrefixBytes;
+                        enqueue_urma_slice(dst_rank_idx, dst_row_offset + off, src + off, kTailBytes);
+                    }
+                    num_extra_slice_wqes += kNumLocalityDomains - 1u;
+                } else {
+                    enqueue_urma_slice(dst_rank_idx, dst_row_offset, src, kConfig.hidden * sizeof(bfloat16_t));
+                }
             }
         }
 
+        if (send_prefix_only) {
+            push.prefix_sent = true;
+            // Ring doorbell immediately so Block 4's completed 80% overlaps Wave 4 compute.
+            if (jetty.num_written_wqes > 0)
+                submit_urma(false);
+            return;
+        }
+
+        push.prefix_sent = false;
         push.m_idx_in_block = core_idx;
         ++ push.pool_block_idx;
 
@@ -2621,7 +2688,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_COMBINE_URMA
     ensure_jetty_ready();
     const bool mte3_drained = submit_urma(true);
-    const uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head - num_nop_wqes;
+    const uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head - num_nop_wqes - num_extra_slice_wqes;
     asc_store_dev(urma_rows + core_idx, num_urma_rows);
     // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
     while (epi.phase != sched::BlockPhase::kDone and
