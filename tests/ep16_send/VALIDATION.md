@@ -152,3 +152,29 @@ MEM访问路径或接收资源，尚未证明硬件内部的具体机制。
 这与快慢分组相关，但静态配置不证明实际选路或跨域代价。此前返回的layer0链路样例
 属于另一层，未将它作为跨机路径归因证据。当前不能进一步断言是二口/六口选路、
 跨域访问、缓存行为或映射配置中的哪一项。
+
+
+## Endpoint交换候选的否定结果
+
+候选提交06119310c538238df262411674b6ff2b75998699按本端报告的带宽系数选择
+UB_MEM endpoint，并交换各rank对peer的本端选择，用于填写远端endpoint后再建立channel。
+两台Host编译成功，但独立single-worker探针没有消除目标分组差异：
+
+| 活跃发送者 | 目标Rank8 P50 μs | 目标Rank12 P50 μs |
+| --- | ---: | ---: |
+| 1 | 4.7815 | 25.2750 |
+| 8 | 4.9230 | 25.5320 |
+
+每项3轮预热、10轮采样，四项payload检查通过，两台退出0、残留0。
+run ID为ep16-4abdd6b8-endpoint-probe-v1，诊断副本在两台各自的
+/dev/shm/ep16-endpoint-fix-probe-4abdd6b8-v1-nodeN/endpoint-probe-v1。
+控制器保留占用标记，未声称独占性能。此结果不证明endpoint对所有场景无影响，
+但不支持把这一候选当作当前差异的修复；已用独立revert提交撤回。
+
+原始Profile的URMA按目标peer统计，纯URMA每worker阶段总时间均值约17.95–18.99 μs，
+Hybrid的URMA约16.10–16.71 μs，没有MEM的4/25 μs两组现象。因此当前未修改URMA选路。
+
+参考TileXR发现另一条待验证路径：IPC导入前通过aclrtIpcMemSetAttr设置
+ACL_RT_IPC_MEM_ATTR_ACCESS_LINK_UB_MULTI_PORT_PATH。它控制内存映射访问属性，
+与HCCL channel endpoint选择不同。DeepGEMM的HCCL远端映射不能直接套用该IPC开关。
+现阶段仅作为下一项实验假设，尚未证明能改善此用例；未引入TileXR源码。

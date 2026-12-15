@@ -1,0 +1,26 @@
+{
+  "run_id": "ep16-4abdd6b8-endpoint-probe-v1",
+  "candidate_revision": "06119310c538238df262411674b6ff2b75998699",
+  "benchmark_base_revision": "45eeffdc144a182250ca12b277b474cebe62fed2",
+  "diagnostic": "single MEM worker, original 12-row kernel overlay, 61440 bytes per sender",
+  "warmups": 3,
+  "samples": 10,
+  "status": "PAYLOAD_PASS_NO_LATENCY_FIX",
+  "performance_contended": true,
+  "owned_remaining": [
+    0,
+    0
+  ],
+  "rows": [
+    {
+      "senders": 1,
+      "peer8_p50_us": 4.7815,
+      "peer12_p50_us": 25.275
+    },
+    {
+      "senders": 8,
+      "peer8_p50_us": 4.923,
+      "peer12_p50_us": 25.532
+    }
+  ]
+}
