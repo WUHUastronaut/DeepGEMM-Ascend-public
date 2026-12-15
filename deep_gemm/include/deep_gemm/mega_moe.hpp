@@ -2,6 +2,15 @@
 #ifndef DEEP_GEMM_NATIVE_A4
 #define DEEP_GEMM_NATIVE_A4 0
 #endif
+#ifndef DEEP_GEMM_DISPATCH_STAGGER
+#define DEEP_GEMM_DISPATCH_STAGGER 1
+#endif
+#ifndef DEEP_GEMM_PUSH_EARLY_SUBMIT
+#define DEEP_GEMM_PUSH_EARLY_SUBMIT 1
+#endif
+#ifndef DEEP_GEMM_PUSH_MODE
+#define DEEP_GEMM_PUSH_MODE 0
+#endif
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/combine_urma.hpp>
@@ -1860,7 +1869,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(
                         buffer, v4_group * kLocalExperts + pull.expert.local_expert_idx));
                     const uint32_t row = expert_m_begin + pull.m_idx_in_block - rows.expert_group_begin;
-                    pull.src_m_idx = comm::dispatch_staggered_src_m_idx(row, rank_idx, pull.src_m_stride, pull.src_count);
+                    pull.src_m_idx = comm::dispatch_src_m_idx(
+                        DEEP_GEMM_DISPATCH_STAGGER, num_tokens, row, rank_idx, pull.src_m_stride, pull.src_count);
                     pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
                 }
             } else {
@@ -1874,7 +1884,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         pull.src_rank_idx = pull.src_first_rank;
                     pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
                 }
-                pull.src_m_idx = comm::dispatch_staggered_src_m_idx(expert_m_begin + core_idx, rank_idx, pull.src_m_stride, pull.src_count);
+                pull.src_m_idx = comm::dispatch_src_m_idx(
+                    DEEP_GEMM_DISPATCH_STAGGER, num_tokens, expert_m_begin + core_idx, rank_idx, pull.src_m_stride, pull.src_count);
                 if (pull.src_rank_idx != pull.src_first_rank and
                     pull.src_m_idx + pull.src_prefix < pull.src_m_end[pull.src_rank_idx - 1])
                     pull.src_rank_idx = pull.src_first_rank;
@@ -2244,7 +2255,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             return asc_load_dev(src_metadata_base + row_in_block);
         };
 
-#if DEEP_GEMM_COMBINE_URMA
+#if DEEP_GEMM_COMBINE_URMA && (DEEP_GEMM_PUSH_MODE != 2)
         // Burst all owned rows of the ready block into URMA WQEs with rank-staggered peer ordering,
         // and defer any self-rank local MTE2/MTE3 copies until remote WQEs are queued/submitted.
         const uint32_t first_row = push.m_idx_in_block;
@@ -2295,7 +2306,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks);
         // Submit remote WQEs immediately if the next block is not ready yet so doorbell fires
         // before advance_epilogue can stall on kLinear2Full or local self-rank MTE3 copies.
-        if (not is_window_end and jetty.num_written_wqes >= overlap_rows and
+        const bool allow_early_submit = (DEEP_GEMM_PUSH_EARLY_SUBMIT == 1) or
+            (DEEP_GEMM_PUSH_EARLY_SUBMIT == 2 and num_tokens <= 512);
+        if (allow_early_submit and not is_window_end and jetty.num_written_wqes >= overlap_rows and
             push.pool_block_idx < push_limit and
             not comm::is_block_ready<kWorkspace>(
                 buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
@@ -2360,13 +2373,34 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
-            const uint32_t stage_idx = push.stage_idx;
-            if (++ push.stage_idx == num_push_stages)
-                push.stage_idx = 0;
             const uint32_t combine_metadata = load_combine_metadata(m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
             const uint32_t dst_rank_idx = combine_metadata >> 24;
+#if DEEP_GEMM_COMBINE_URMA
+            if (jetty.has_peer(dst_rank_idx)) {
+                if (jetty.num_written_wqes == 0) {
+                    if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
+                        jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
+                        submit_urma(true);
+                        retire_urma();
+                    }
+                    if constexpr (kTimer && kConfig.num_ranks > 1)
+                        send_trace = timer.begin(AIV_COMBINE_URMA_SEND);
+                    jetty.begin_stage(jetty_state->head);
+                }
+                const uint64_t dst_offset = kWorkspace.combine_input.offset +
+                    (active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden) * sizeof(bfloat16_t);
+                jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
+                                                  kConfig.hidden * sizeof(bfloat16_t));
+                if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
+                    submit_urma(false);
+                continue;
+            }
+#endif
+            const uint32_t stage_idx = push.stage_idx;
+            if (++ push.stage_idx == num_push_stages)
+                push.stage_idx = 0;
 
             if constexpr (kTimer)
                 if (combine_rows++ == 0)
@@ -2404,6 +2438,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 (not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
                 push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
                     buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks)) {
+#if DEEP_GEMM_COMBINE_URMA
+                submit_urma(true);
+                retire_urma();
+#endif
                 // Cores without peer flags still publish their local window contribution.
                 uint32_t progress_trace = MAX_DYNAMIC_ITER;
                 if constexpr (kTimer && !kSentinel)
@@ -2577,7 +2615,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
             advance_dispatch_pull();
         // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
-        if (metadata_ready and push.pool_block_idx < push_limit and
+        const bool epi_progressed = (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m);
+        const bool yield_push_to_swiglu = (DEEP_GEMM_PUSH_MODE == 1) and epi_progressed and
+            (epi.phase == sched::BlockPhase::kLinear1 or epi.phase == sched::BlockPhase::kSharedLinear1 or epi.phase == sched::BlockPhase::kNone);
+        if (not yield_push_to_swiglu and metadata_ready and push.pool_block_idx < push_limit and
             (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
             advance_combine_push(push_limit);
         // Return epilogue credits and submit sends before spending the remaining turn on reduction

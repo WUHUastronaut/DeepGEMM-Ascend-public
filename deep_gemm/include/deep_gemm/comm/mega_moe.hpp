@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef DEEP_GEMM_META_SUBTIMER
+#define DEEP_GEMM_META_SUBTIMER 0
+#endif
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -154,6 +158,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     // Cover destination ranks and one expert per sending thread group, within the core budget.
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
     const uint32_t thread_idx = threadIdx.x;
+#if DEEP_GEMM_META_SUBTIMER
+    uint64_t meta_t0 = 0, meta_t1 = 0, meta_t2 = 0, meta_t3 = 0, meta_t4 = 0, meta_t5 = 0;
+    const bool meta_trace = (core_idx == 0 and thread_idx == 0 and (DEEP_GEMM_META_SUBTIMER > 1 or rank_idx == 0));
+    if (meta_trace)
+        meta_t0 = clock64();
+#endif
 
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     if constexpr (kLowLatency) {
@@ -227,8 +237,17 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     layout::kCountArrivalBit | ub_expert_send_count[expert_idx]);
             }
         };
-        if constexpr (kLowLatency)
+        if constexpr (kLowLatency) {
+#if DEEP_GEMM_META_SUBTIMER
+            if (meta_trace)
+                meta_t1 = clock64();
+#endif
             send_counts();
+#if DEEP_GEMM_META_SUBTIMER
+            if (meta_trace)
+                meta_t2 = clock64();
+#endif
+        }
         // Each warp sends one expert at a time
         constexpr uint32_t kNumWarps = layout::kNumDispatchThreads / kNumThreadsPerWarp;
         const uint32_t lane_idx = thread_idx % kNumThreadsPerWarp;
@@ -265,6 +284,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             asc_syncthreads();
             send_counts();
         }
+#if DEEP_GEMM_META_SUBTIMER
+        if (meta_trace)
+            meta_t3 = clock64();
+#endif
     }
 
     // Retire outgoing counts while the first warp builds incoming prefixes.
@@ -338,6 +361,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     if (thread_idx < kNumThreadsPerWarp and core_idx < kNumExpertsPerRank) {
         asc_threadfence();
         if (thread_idx == 0) {
+#if DEEP_GEMM_META_SUBTIMER
+            if (meta_trace)
+                meta_t4 = clock64();
+#endif
             if constexpr (kConfig.pod_union_phases) {
                 asc_atomic_add(kWorkspace.pod_phase0_blocks.get_ptr(buffer), contributed_phase0_blocks);
                 asc_threadfence();
@@ -351,6 +378,19 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         uint32_t packed_count;
         DG_SIMT_WAIT_UNTIL(((packed_count = *routed_m_block_count_ptr) & ~layout::kCountValueMask) == min(kNumExpertsPerRank, kNumAICores) * layout::kCountArrivalBit,
             __asc_simt_vf::printf("MegaMoE metadata count timeout: rank=%u core=%u packed_count=0x%x\n", rank_idx, core_idx, packed_count));
+#if DEEP_GEMM_META_SUBTIMER
+        if (meta_trace) {
+            meta_t5 = clock64();
+            __asc_simt_vf::printf("META_SUB rank=%u bs=%u stage=%llu send_cnt=%llu send_meta=%llu recv_cnt=%llu barrier=%llu total=%llu\n",
+                                  rank_idx, num_tokens,
+                                  static_cast<unsigned long long>(meta_t1 - meta_t0),
+                                  static_cast<unsigned long long>(meta_t2 - meta_t1),
+                                  static_cast<unsigned long long>(meta_t3 - meta_t2),
+                                  static_cast<unsigned long long>(meta_t4 - meta_t3),
+                                  static_cast<unsigned long long>(meta_t5 - meta_t4),
+                                  static_cast<unsigned long long>(meta_t5 - meta_t0));
+        }
+#endif
     }
 
     // Large-batch early reduction needs each route's producer block; low-latency mode waits on the final prefix.

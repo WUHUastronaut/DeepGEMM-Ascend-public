@@ -172,6 +172,22 @@ static void test_pull_stages_budget() {
     assert(combine_urma_pull_stages(true, 3u, 4u, UBSizeBytes - 1024u, 5280u, UBSizeBytes) == 3u);
 }
 
+static void test_dispatch_stagger_modes() {
+    constexpr uint32_t kCount = 1024u, kStride = 17u;
+    for (uint32_t rank = 0; rank < 64; ++rank) {
+        // Mode 0: exact d488218 (no rank offset).
+        assert(dispatch_src_m_idx(0u, 1024u, 3u, rank, kStride, kCount) == (3u * kStride) % kCount);
+        assert(dispatch_src_m_idx(0u, 128u, 3u, rank, kStride, kCount) == (3u * kStride) % kCount);
+        // Mode 1: always staggered (cb8f76b).
+        assert(dispatch_src_m_idx(1u, 1024u, 3u, rank, kStride, kCount) ==
+               dispatch_staggered_src_m_idx(3u, rank, kStride, kCount));
+        // Mode 2: staggered for BS<=512, unstaggered for BS>512.
+        assert(dispatch_src_m_idx(2u, 512u, 3u, rank, kStride, kCount) ==
+               dispatch_staggered_src_m_idx(3u, rank, kStride, kCount));
+        assert(dispatch_src_m_idx(2u, 1024u, 3u, rank, kStride, kCount) == (3u * kStride) % kCount);
+    }
+}
+
 int main() {
     test_perm_bijection_and_stagger();
     test_owned_rows_and_local_remote_partition();
@@ -179,5 +195,6 @@ int main() {
     test_dispatch_stagger_preserves_urma_lane_balance();
     test_ub_meta_cache_and_reduce_heuristics();
     test_pull_stages_budget();
+    test_dispatch_stagger_modes();
     return 0;
 }

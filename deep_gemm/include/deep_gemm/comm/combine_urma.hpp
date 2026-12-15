@@ -49,6 +49,17 @@ __aicore__ constexpr uint32_t dispatch_staggered_src_m_idx(uint32_t logical_row,
         (static_cast<uint64_t>(logical_row) + rank_idx) * src_m_stride % src_count);
 }
 
+// Configurable wrapper for BS1024 tail ablation: 0=off (d488218), 1=always on (cb8f76b), 2=BS<=512 only.
+__aicore__ constexpr uint32_t dispatch_src_m_idx(uint32_t stagger_mode, uint32_t num_tokens,
+                                                 uint32_t logical_row, uint32_t rank_idx,
+                                                 uint32_t src_m_stride, uint32_t src_count) {
+    if (src_count <= 1)
+        return 0;
+    const bool use_stagger = (stagger_mode == 1) or (stagger_mode == 2 and num_tokens <= 512);
+    return static_cast<uint32_t>(
+        (static_cast<uint64_t>(logical_row) + (use_stagger ? rank_idx : 0u)) * src_m_stride % src_count);
+}
+
 __aicore__ constexpr uint32_t combine_urma_meta_cache_blocks(bool pod_union_off, uint32_t wqe_end_addr,
                                                              uint32_t push_ub_end, uint32_t max_owned_rows_per_block) {
     const uint32_t cache_bytes = aligned(
