@@ -42,18 +42,21 @@ struct Trace {
 template <bool Profile>
 __aicore__ inline bool send_urma(__gm__ uint8_t* buf, __gm__ void* channels, uint32_t rank,
                                 uint32_t worker, Route route, Trace<Profile>& trace) {
-    __ubuf__ urma::State<16> state;
+    // Use raw UB storage as in the native communication kernel. State's
+    // implicit C++ constructor has no UB address-space specialization.
+    __ubuf__ uint64_t state_words[sizeof(urma::State<16>) / sizeof(uint64_t)];
+    auto* state = reinterpret_cast<__ubuf__ urma::State<16>*>(state_words);
     __ubuf__ uint64_t wqes[2 * 9 * 8];
-    urma::Jetty<16, 2, 9, kStage> jetty(&state, wqes, channels, rank, worker);
-    if (!jetty.has_peer(route.peer) || state.sq_depth < kRows + 4 ||
-        state.cq_depth < 2 || state.completed != state.completions)
+    urma::Jetty<16, 2, 9, kStage> jetty(state, wqes, channels, rank, worker);
+    if (!jetty.has_peer(route.peer) || state->sq_depth < kRows + 4 ||
+        state->cq_depth < 2 || state->completed != state->completions)
         return false;
     trace.next();
     for (uint32_t begin = 0; begin < kRows; begin += 8) {
-        jetty.begin_stage(state.head);
+        jetty.begin_stage(state->head);
         trace.next();
         for (uint32_t i = begin; i < begin + 8 && i < kRows; ++i)
-            state.head = jetty.write_at(state.head, route.peer, route.dst + i * kBytes,
+            state->head = jetty.write_at(state->head, route.peer, route.dst + i * kBytes,
                                         buf + route.src(i), kBytes);
         jetty.checkpoint_last_write();
         trace.next();
@@ -66,7 +69,7 @@ __aicore__ inline bool send_urma(__gm__ uint8_t* buf, __gm__ void* channels, uin
         trace.next();
     }
     const auto start = asc_get_system_cycle();
-    while (jetty.poll() != state.completions)
+    while (jetty.poll() != state->completions)
         if (asc_get_system_cycle() - start > 5'000'000'000ULL)
             return false;
     return true;
