@@ -50,3 +50,7 @@ g++ -std=c++17 -O2 -I deep_gemm/include tests/dispatch_packet_layout_cpu.cpp -o 
 /tmp/dispatch-packets
 python3 -m unittest discover -s tests/dispatch_comm -v
 ```
+
+## Perfetto 导出
+
+运行 `python3 tests/dispatch_comm/export_trace.py "$OUTPUT"`，校验 30 轮报告和统计一致性后，输出 25 个独立的 `perfetto/epoch-NN.json`，打印 CLOS 时长居中的实测轮次文件路径。可直接在 Perfetto 打开。以全局最早发送核入口为时间零点，概览给出 CLOS 窗口与首波就绪时间。各 rank 轨道保留发送起止、每块跨机检测与输出就绪打点。Ready intervals 是相邻块就绪间隔，不能当作独立传输耗时。
