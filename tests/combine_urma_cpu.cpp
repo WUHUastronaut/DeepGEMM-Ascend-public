@@ -170,6 +170,10 @@ static void test_pull_stages_budget() {
     assert(combine_urma_pull_stages(true, 3u, 4u, 190000u, 5280u, UBSizeBytes) == 4u);
     assert(combine_urma_pull_stages(false, 3u, 4u, 190000u, 5280u, UBSizeBytes) == 3u);
     assert(combine_urma_pull_stages(true, 3u, 4u, UBSizeBytes - 1024u, 5280u, UBSizeBytes) == 3u);
+    assert(!combine_urma_allow_early_submit(1u));
+    assert(!combine_urma_allow_early_submit(32u));
+    assert(combine_urma_allow_early_submit(64u));
+    assert(combine_urma_allow_early_submit(1024u));
 }
 
 int main() {

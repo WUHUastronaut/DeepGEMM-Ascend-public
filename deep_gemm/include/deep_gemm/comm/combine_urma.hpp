@@ -75,4 +75,10 @@ __aicore__ constexpr uint32_t combine_sentinel_max_idle_backoff(uint32_t num_rem
     return (preload_stages > 0 and num_remaining_tokens <= preload_stages) ? 64u : 256u;
 }
 
+// BS<=32 owns at most 1 row/core/block; avoid per-block synchronous MTE3 flush doorbells
+// and let idle GMM2 waits or final submit coalesce them. Larger batches overlap blocks 0..N-2.
+__aicore__ constexpr bool combine_urma_allow_early_submit(uint32_t num_tokens) {
+    return num_tokens > 32u;
+}
+
 } // namespace deep_gemm::mega_moe::comm

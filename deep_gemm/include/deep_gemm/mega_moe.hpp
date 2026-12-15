@@ -2051,8 +2051,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     EpilogueState epi{.expert = {.rank_idx = rank_idx}};
 
-    // Process Linear1 rows or wait for Linear2 stores
-    const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
+    // Process Linear1 rows or wait for Linear2 stores; returns true when a Linear1 SwiGLU step progressed.
+    const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> bool {
         if (epi.phase == sched::BlockPhase::kNone)
             epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(
                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, metadata_ready, phase0_blocks, buffer);
@@ -2072,7 +2072,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             metadata_ready = true;
         }
         if (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kDone)
-            return;
+            return false;
         // Prioritize initial pull and routed pushes over shared epilogue in low-latency mode,
         // without starving multi-wave shared Linear1 credits or spinning idle while V5 waits for metadata.
         const uint32_t active_routed_blocks = lag_enabled ? lag_split :
@@ -2083,11 +2083,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms;
         if (kLowLatency and ((epi.phase == sched::BlockPhase::kSharedLinear1 and can_pull_now and not shared_l1_needs_credit and pull.pool_block_idx < first_pull_end) or
                            (epi.phase == sched::BlockPhase::kSharedLinear2 and not routed_push_submitted)))
-            return;
+            return false;
 
         // Issued tasks still need their FIX completion event
         if (epi.m_idx_in_block == 0 and asc_load_dev(num_issued_gemms_ptr) == epi.num_completed_gemms)
-            return;
+            return false;
 
         const bool is_shared = epi.phase == sched::BlockPhase::kSharedLinear1 or epi.phase == sched::BlockPhase::kSharedLinear2;
         const bool is_linear1 = epi.phase == sched::BlockPhase::kLinear1 or epi.phase == sched::BlockPhase::kSharedLinear1;
@@ -2105,7 +2105,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
                                                         num_shared_m_blocks + pool_block_idx - kConfig.get_num_ring_blocks(),
                                                         kConfig.get_num_linear2_n_blocks()))
-                return;
+                return false;
 
 #if DEEP_GEMM_NATIVE_A4
             const uint32_t valid_m = is_shared ? min(num_tokens - pool_block_idx * BLOCK_M, BLOCK_M)
@@ -2169,7 +2169,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             notify_intra_block<PIPE_MTE3, 1>(kLinear1Empty, stage_idx);
 
             if (epi.m_idx_in_block != epi.valid_m)
-                return;
+                return true;
             epi.m_idx_in_block = 0;
 #endif
         }
@@ -2195,6 +2195,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 publish_block_progress(layout::kLinear2Ready, 0);
         }
         epi.phase = sched::BlockPhase::kNone;
+        return is_linear1;
     };
 
     struct CombinePushState {
@@ -2295,7 +2296,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks);
         // Submit remote WQEs immediately if the next block is not ready yet so doorbell fires
         // before advance_epilogue can stall on kLinear2Full or local self-rank MTE3 copies.
-        if (not is_window_end and jetty.num_written_wqes >= overlap_rows and
+        // Skip per-block early submit at BS<=32 (<=1 row/core/block) to avoid extra MTE3 sync drains.
+        if (comm::combine_urma_allow_early_submit(num_tokens) and not is_window_end and
+            jetty.num_written_wqes >= overlap_rows and
             push.pool_block_idx < push_limit and
             not comm::is_block_ready<kWorkspace>(
                 buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
@@ -2540,7 +2543,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not kLowLatency and metadata_ready)
             advance_combine_completion();
 
-        advance_epilogue(not kLowLatency);
+        const bool swiglu_progressed = advance_epilogue(not kLowLatency);
 
         if constexpr (kConfig.pod_union_phases) {
             if (metadata_ready and not phase0_released and pull.pool_block_idx == phase0_blocks and push.pool_block_idx == phase0_blocks) {
@@ -2576,8 +2579,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if ((metadata_ready and pull.pool_block_idx < pull_limit) or
             (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
             advance_dispatch_pull();
+        // Prioritize active Linear1 SwiGLU over block-burst Combine Push so AIC GMM2 never starves on kLinear1Ready.
         // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
-        if (metadata_ready and push.pool_block_idx < push_limit and
+        if (not (kLowLatency and swiglu_progressed) and metadata_ready and push.pool_block_idx < push_limit and
             (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
             advance_combine_push(push_limit);
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
