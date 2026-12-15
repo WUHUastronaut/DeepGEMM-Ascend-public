@@ -1,0 +1,104 @@
+{
+  "run_id": "ep16-4abdd6b8-measure-v1",
+  "revision": "45eeffdc144a182250ca12b277b474cebe62fed2",
+  "hosts": [
+    "7.248.102.57",
+    "7.248.102.58"
+  ],
+  "world": 16,
+  "bs_per_rank": 64,
+  "topk": 6,
+  "row_bytes": 5120,
+  "bytes_per_rank": 983040,
+  "clock_backend": "tilexr",
+  "clock_version": "0.3.0",
+  "warmups": 10,
+  "samples": 30,
+  "profile_samples": 1,
+  "status": "PASS",
+  "node_exit_codes": [
+    0,
+    0
+  ],
+  "owned_remaining": [
+    0,
+    0
+  ],
+  "performance_contended_flag": true,
+  "interference_attribution": "unresolved; ownership lookup can race with process exit",
+  "cases": [
+    {
+      "case": "mem",
+      "p50_us": 26.6405,
+      "p95_us": 27.3012,
+      "p50_gbps_per_rank": 36.90021520548608,
+      "profile_us": 26.231
+    },
+    {
+      "case": "urma",
+      "p50_us": 19.68,
+      "p95_us": 21.2626,
+      "p50_gbps_per_rank": 49.951224155192605,
+      "profile_us": 20.426
+    },
+    {
+      "case": "hybrid",
+      "p50_us": 27.325,
+      "p95_us": 27.9628,
+      "p50_gbps_per_rank": 35.97584648733261,
+      "profile_us": 27.573
+    }
+  ],
+  "valid_rank_samples_per_case": 480,
+  "complete_trace_files": 48,
+  "tilexr_extension_sha256": "0de6f9e3671b30855bd5e4a2f8280811f363d27ff7ea6aa6b8eb7ee73ed05ba2",
+  "clock_metric_us": {
+    "mem": {
+      "start_skew_p50": 0.1215,
+      "release_skew_p50": 0.008,
+      "error_bound_max_per_round_p50": 1.353,
+      "error_bound_max": 1.702
+    },
+    "urma": {
+      "start_skew_p50": 0.1345,
+      "release_skew_p50": 0.008,
+      "error_bound_max_per_round_p50": 1.355,
+      "error_bound_max": 1.701
+    },
+    "hybrid": {
+      "start_skew_p50": 0.082,
+      "release_skew_p50": 0.008,
+      "error_bound_max_per_round_p50": 1.3555,
+      "error_bound_max": 1.703
+    }
+  },
+  "trace_event_counts": {
+    "mem": 12800,
+    "urma": 3072,
+    "hybrid": 7936
+  },
+  "stage_mean_per_worker_us": {
+    "mem": {
+      "INIT": 0.024890625,
+      "UB_CREDIT_WAIT": 1.9992578124999998,
+      "MTE2_ISSUE": 0.54755078125,
+      "MTE2_TO_MTE3_WAIT": 0.8199453125,
+      "MTE3_ISSUE": 0.50929296875,
+      "MTE3_DRAIN": 10.79540234375
+    },
+    "urma": {
+      "INIT": 5.84003515625,
+      "WQE_BUFFER_WAIT": 0.0551640625,
+      "WQE_BUILD": 1.98608984375,
+      "SQ_COPY_ISSUE": 0.26117578124999996,
+      "SQ_COPY_WAIT": 0.22686328125,
+      "DOORBELL": 0.26705078125,
+      "CQ_WAIT": 9.601859375
+    }
+  },
+  "stage_statistic": "single detailed profile iteration; mean sum per worker over 16 ranks; not global critical-path attribution",
+  "raw_result_roots": [
+    "/dev/shm/ep16-send-4abdd6b8-v1-node0/measure-v1",
+    "/dev/shm/ep16-send-4abdd6b8-v1-node1/measure-v1"
+  ]
+}

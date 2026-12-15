@@ -23,5 +23,6 @@ SHA256SUMS.upstream 为原始清单。
 LICENSE 保留上游 CANN Open Software License Agreement Version 2.0 及版权说明。
 
 本目录的静态检查只能确认文件校验和、wheel ABI 标签与 ELF 架构。
-当前 benchmark 尚无实际安装、成功导入或 EP16 运行的验证结果。目标机导入尝试超时，
-随包测试报告仅描述其原有测试，不能作为本 benchmark 的通过证据。
+本 benchmark 已在两台 Ascend950DT、CANN9.3.0.P257 容器中安装、导入并完成
+EP16 三项用例，每项30轮采样。详情见 ../../VALIDATION.md。
+随包测试报告仅描述其原有测试，当前用例证据以该验证记录为准。

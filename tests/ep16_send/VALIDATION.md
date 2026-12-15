@@ -1,0 +1,110 @@
+# EP16 带宽与校时验证
+
+2026-12-15 在原8机 POD 中选两台运行 EP16，测试提交为
+45eeffdc144a182250ca12b277b474cebe62fed2，run ID 为 ep16-4abdd6b8-measure-v1。
+三类用例均通过，16 个 rank 正常退出，收尾确认两台本任务进程残留均为0。
+
+每项10轮预热、30轮正式采样、1轮详细打点。每项核对480个有效rank样本，
+三项共48份完整Trace。详细数字保存在 [结果 JSON](results/2026-12-15-ep16.json)。
+
+## 环境与规格
+
+| 项目 | 本次配置 |
+| --- | --- |
+| 主机 | 7.248.102.57、7.248.102.58，各8卡 |
+| NPU | Ascend950DT，驱动26.3.0.b061 |
+| 容器环境 | CANN9.3.0.P257，Python3.12.13，torch2.10.0、torch_npu2.10.0.post7 |
+| Host编译 | CANN HCC GCC14.3，系统GCC12缺少所需format头文件 |
+| 输入 | 每卡64个token，TopK6，5120 B/token，目标rank互异且均衡 |
+| 实际路由 | 仅执行跨机8个peer，每peer24行，每卡192行、983040 B |
+| 并行度 | 每卡16个AIV worker，每个12行 |
+| Hybrid | URMA/MEM各8个worker，每peer各12行 |
+| 校时 | TileXR0.3.0 wheel，显式 --clock-backend tilexr，无Drift |
+
+业务通信使用DeepGEMM Jetty、SymmBuffer和MTE。TileXR仅负责独立校准与同stream定时放行。
+包安装于各节点本任务的site目录，没有替换系统包。两台加载的时钟扩展SHA256均为
+0de6f9e3671b30855bd5e4a2f8280811f363d27ff7ea6aa6b8eb7ee73ed05ba2。
+
+## 带宽结果
+
+| 用例 | P50耗时 μs | P95耗时 μs | P50 GB/s/rank | 最慢rank Event P50 μs |
+| --- | ---: | ---: | ---: | ---: |
+| MEM | 26.6405 | 27.3012 | 36.9002 | 27.1910 |
+| URMA | 19.6800 | 21.2626 | 49.9512 | 20.2660 |
+| Hybrid50% | 27.3250 | 27.9628 | 35.9758 | 27.9115 |
+
+主耗时为校正到rank0时间轴后的最晚worker发送完成减最早worker开始。
+URMA等最终CQE，MEM等最终MTE3完成。每卡带宽为983040/(耗时μs×1000)。
+每轮先算带宽，再对30轮取中位数。Event口径采用各rank耗时的最大值作辅助对照。
+
+此规格下纯URMA带宽最高，固定50%混合未取得收益。该结论仅覆盖本次小BS、热源工作集、
+固定核数和路由。未扫描比例、QP数、token行宽或更大规模，也未测完整MoE吞吐。
+
+按用户要求，目标16卡连续空闲5秒、启动前复查后启动，运行中出现其他占用继续执行。
+控制器保存了interference_observed/performance_contended标记。最后一次记录中的部分
+被标记PID与本任务采样PID重合，归属读取可能与进程退出竞争，无法单凭此标记证明正式采样
+持续受到外部任务竞争。本报告保留标记，不宣称这是独占环境带宽。
+
+## 校时记录
+
+| 用例 | 每轮启动极差P50 μs | 校正后release极差P50 μs | 每轮最大RTT/2指标P50 μs | RTT/2最大值 μs |
+| --- | ---: | ---: | ---: | ---: |
+| MEM | 0.1215 | 0.008 | 1.3530 | 1.702 |
+| URMA | 0.1345 | 0.008 | 1.3550 | 1.701 |
+| Hybrid | 0.0820 | 0.008 | 1.3555 | 1.703 |
+
+每次调用重新校准，验证共同reference，拒绝错过deadline的轮次。
+release极差和RTT/2都是协议观测指标，不能当作实际物理同步误差或精度证明。
+没有外部硬件真值或独立残差验证，本次没有测量端到端接收可见性。
+
+## 分段记录
+
+下面为单轮Profile中每worker累计阶段耗时的均值，跨16卡所有该路径worker统计。
+URMA每worker构造两批，MEM每worker搬运12行。均值已累计重复事件，
+不能把不同worker、不同路径的阶段相加解释为全局关键路径。
+
+| URMA阶段 | 均值 μs/worker |
+| --- | ---: |
+| Jetty初始化 | 5.840 |
+| WQE buffer等待，两批累计 | 0.055 |
+| WQE构造，两批累计 | 1.986 |
+| SQ Copy下发，两批累计 | 0.261 |
+| SQ Copy完成等待，两批累计 | 0.227 |
+| SQ Head、屏障与Doorbell，两批累计 | 0.267 |
+| 最终CQ等待 | 9.602 |
+
+| MEM阶段 | 均值 μs/worker |
+| --- | ---: |
+| 初始化 | 0.025 |
+| UB credit等待，12行累计 | 1.999 |
+| MTE2下发，12行累计 | 0.548 |
+| MTE2→MTE3依赖，12行累计 | 0.820 |
+| MTE3下发，12行累计 | 0.509 |
+| 最终MTE3排空 | 10.795 |
+
+本用例每核仅12个WRITE，启动前检查SQ容量，没有实际SQ空间等待循环。
+CQ等待与WQE写入SQ的完成等待已独立打点。阶段描述软件提交边界，
+MTE异步执行允许重叠，不能据此直接推算链路忙时。
+
+Profile总时间分别为MEM26.231、URMA20.426、Hybrid27.573 μs。
+相对Performance中位数分别为0.9846、1.0379、1.0091倍。每项仅1轮Profile，
+该比值混合了采样波动与打点开销，不能当作稳定开销估计。
+
+## 原始记录与复现
+
+节点0结果位于/dev/shm/ep16-send-4abdd6b8-v1-node0/measure-v1，
+节点1位于/dev/shm/ep16-send-4abdd6b8-v1-node1/measure-v1。
+每rank目录有manifest、逐轮JSONL、profile原始记录、Trace、summary JSON及CSV。
+节点父目录的measure-harvest.json保存逐节点核对摘要和48份Trace的哈希。
+跳板机/dev/shm/ep16-controller-4abdd6b8-measure-v1/result.json保存控制与清理回执。
+原始大文件保留在绿区，本分支收录经核对的指标摘要。
+
+两台分别执行README中的torchrun命令，并追加以下参数。
+
+    --clock-backend tilexr --clock-endpoint 7.248.102.57:49716     --clock-domain 100 --clock-transport memory     --warmups 10 --samples 30 --profile-samples 1
+
+MASTER_PORT本次为49548。复现前确认端口可用，使用新的输出目录和run ID。
+
+既往失败记录仍保留，包含脚本传输转义、Windows CRLF、UB State声明编译错误、
+系统GCC缺少format、外部占用后停止和启动锁目录复用。本次成功记录对应上述明确提交，
+没有将旧失败轮或被中止轮混入30轮结果。

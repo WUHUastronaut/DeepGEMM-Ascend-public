@@ -98,9 +98,11 @@ Profile 单独测量并输出相对 Performance 的开销比例。
 
 ## 当前验证状态
 
-CPU 路由、完整接收区覆盖和逐字节模拟、C++/Python 地址一致性、
-时间窗口计算、异常样本拒绝和 trace 解码已验证。
-TileXR 接口通过 mock 契约检查，随仓 wheel 完成静态校验。
-目标机导入尝试超时，没有安装实际 wheel 或成功运行的证据。
-本机只有 CANN9.1，缺少基线所需 asc_store_l2_cache_mode 等 API，Bisheng 设备编译失败。
-本机无可见 NPU，也没有 torch/torch_npu，Host 扩展编译与 EP16 上板仍待目标环境验证。
+CPU六项核心检查通过。Ascend950DT、CANN9.3.0.P257、Python3.12环境已完成
+两节点Host/Device编译与扩展加载，Host使用CANN HCC GCC14.3。
+随仓TileXR0.3 wheel已在独立site目录安装并成功运行。
+
+测试提交45eeffd完成EP16三项用例，每项10轮预热、30轮采样和1轮Profile，
+逐rank校验通过，两台进程正常退出且本任务残留为0。
+运行控制保留占用干扰标记，独占环境带宽未验证。
+详细结果、校时指标和分段口径见 [验证记录](VALIDATION.md)。
