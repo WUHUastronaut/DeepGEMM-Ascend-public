@@ -95,10 +95,12 @@ Profile 单独测量并输出相对 Performance 的开销比例。
 每个 rank 保存 manifest.json、逐轮 JSONL、profile 原始记录、Perfetto trace JSON，
 以及 summary.json/CSV。Trace 时间采用 rank0 reference，文件可直接放入 Perfetto，
 同一轮各 rank 的 traceEvents 可合并到同一个 JSON。
+thread ID使用1000 + rank × 16 + worker，全局唯一且非零，避免Perfetto轨道身份冲突。
+逻辑rank和worker同时保存在事件args中。
 
 ## 当前验证状态
 
-CPU六项核心检查通过。Ascend950DT、CANN9.3.0.P257、Python3.12环境已完成
+CPU七项核心检查通过。Ascend950DT、CANN9.3.0.P257、Python3.12环境已完成
 两节点Host/Device编译与扩展加载，Host使用CANN HCC GCC14.3。
 随仓TileXR0.3 wheel已在独立site目录安装并成功运行。
 

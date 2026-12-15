@@ -39,7 +39,8 @@ def trace_events(ticks, rank, mode, info):
             raise ValueError("unordered stage trace")
         for label, start, end in zip(labels, boundaries, boundaries[1:]):
             events.append(dict(name=label, cat="URMA" if is_urma else "MEM",
-                               ph="X", pid=rank, tid=worker,
+                               ph="X", pid=rank, tid=1000 + rank * WORKERS + worker,
+                               args=dict(rank=rank, worker=worker),
                                ts=(start + offset - origin) / scale,
                                dur=(end - start) / scale))
     return events

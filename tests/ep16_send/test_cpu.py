@@ -119,12 +119,26 @@ int main() {
             events = trace_events(ticks, 0, mode,
                                   dict(offset_cycles=10, reference_cycle=50))
             for worker in range(16):
-                lane = [e for e in events if e["tid"] == worker]
+                lane = [e for e in events if e["tid"] == 1000 + worker]
                 self.assertAlmostEqual(sum(e["dur"] for e in lane), .9)
                 self.assertEqual(lane[-1]["name"], "CQ_WAIT" if worker < count else "MTE3_DRAIN")
             ticks[0][2] = 0
             with self.assertRaises(ValueError):
                 trace_events(ticks, 0, mode, dict(offset_cycles=0, reference_cycle=0))
+
+    def test_perfetto_thread_ids_are_unique_nonzero_and_separate_from_pids(self):
+        ticks = [[100, 1000, *range(101, 150), *([0] * 13)] for _ in range(16)]
+        tracks = set()
+        for rank in range(16):
+            events = trace_events(ticks, rank, "mem",
+                                 dict(offset_cycles=0, reference_cycle=0))
+            for worker in range(16):
+                lane = [e for e in events if e["args"]["worker"] == worker]
+                self.assertEqual(sum(e["name"] == "INIT" for e in lane), 1)
+                self.assertEqual({e["tid"] for e in lane}, {1000 + rank * 16 + worker})
+            tracks.update(e["tid"] for e in events)
+        self.assertEqual(len(tracks), 256)
+        self.assertTrue(tracks.isdisjoint(range(16)))
 
     def test_tilexr_uses_business_stream_and_rejects_missed_deadline(self):
         from alignment import TileXRAlign

@@ -108,3 +108,15 @@ MASTER_PORT本次为49548。复现前确认端口可用，使用新的输出目�
 既往失败记录仍保留，包含脚本传输转义、Windows CRLF、UB State声明编译错误、
 系统GCC缺少format、外部占用后停止和启动锁目录复用。本次成功记录对应上述明确提交，
 没有将旧失败轮或被中止轮混入30轮结果。
+
+
+## Perfetto轨道修正
+
+初版Trace将worker 0–15直接用作thread ID，跨rank复用且包含0。
+Perfetto的线程身份及tid=0处理会导致轨道归属冲突，实际观察到rank01的worker 1
+显示两条重叠INIT。使用Trace Processor的16进程复现确认了此问题。
+
+导出器现使用1000 + rank × 16 + worker作为thread ID，逻辑worker保存在事件args。
+七项CPU检查通过，并用Trace Processor导入16 rank的合成Trace，确认256条worker轨道
+均只有一个INIT，rank01的16个worker均独立。现有合并文件从原始Trace重新生成，
+仅调整线程标识与展示元数据，不改原始时间戳、带宽样本或校验结果。
