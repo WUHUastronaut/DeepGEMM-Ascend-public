@@ -22,12 +22,14 @@ MTE2/MTE3，两槽 UB 流水。未使用 TileXR 的数据传输底座。
 
 默认使用 DeepGEMM ClockAlign，每次调用重新校准。可通过 --clock-backend tilexr
 使用 TileXR PR #276 的自闭环 Session。PR 接口核对版本为
-9d57bd51b9536a7e5b283c95cfaa88abb3260af2，适配 0.4 API。
+9d57bd51b9536a7e5b283c95cfaa88abb3260af2。随仓提供用户已有的 0.3 wheel，
+使用基础 Session 接口，不要求 0.4 的 clock_validation。
 
 部署端安装与 Python ABI、aarch64、CANN、SoC 匹配的 tilexr wheel 即可。wheel 内
 已有校时所需编译扩展、Host .so 和设备 .o，不需要 TileXR 头文件或部署端 JIT。
 DeepGEMM 业务 kernel 仍使用自己的 JIT。选择 tilexr 后缺少包会直接失败。
-截至本次核对，GitHub Releases API 返回空列表，未下载或验证实际发行 wheel。
+随仓 wheel 与安装说明见 [vendor/tilexr](vendor/tilexr/NOTICE.md)。该 wheel 的构建提交未确认，
+来源与 SHA256 保存在 provenance.json，原始使用说明及测试报告一并保留。
 
 校准与 deadline 生成发生在正式计时前，sleep_at 排入业务 current stream，
 业务起始 event 与发送 kernel 紧随其后。错过 deadline 或 payload 错误会拒绝整轮，
@@ -98,6 +100,7 @@ Profile 单独测量并输出相对 Performance 的开销比例。
 
 CPU 路由、完整接收区覆盖和逐字节模拟、C++/Python 地址一致性、
 时间窗口计算、异常样本拒绝和 trace 解码已验证。
-TileXR 接口通过 mock 契约检查，没有安装实际 wheel 的运行证据。
+TileXR 接口通过 mock 契约检查，随仓 wheel 完成静态校验。
+目标机导入尝试超时，没有安装实际 wheel 或成功运行的证据。
 本机只有 CANN9.1，缺少基线所需 asc_store_l2_cache_mode 等 API，Bisheng 设备编译失败。
 本机无可见 NPU，也没有 torch/torch_npu，Host 扩展编译与 EP16 上板仍待目标环境验证。

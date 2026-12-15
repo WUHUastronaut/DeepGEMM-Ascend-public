@@ -110,6 +110,7 @@ def main():
     manifest = dict(spec=plan, arguments={k: str(v) if isinstance(v, Path) else v
                                         for k, v in vars(args).items()},
                     rank=rank, host=hosts[rank], clock_backend=args.clock_backend,
+                    clock_package=getattr(align, "metadata", None),
                     torch=torch.__version__, torch_npu=torch_npu.__version__,
                     deep_gemm=deep_gemm.__file__,
                     source_sha256={str(p.relative_to(Path(__file__).resolve().parents[2])):

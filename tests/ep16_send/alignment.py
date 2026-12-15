@@ -6,6 +6,13 @@ class TileXRAlign:
     def __init__(self, group, lead_us, endpoint, domain, transport):
         import torch
         from tilexr import clock
+        from importlib.metadata import version
+        from pathlib import Path
+        import hashlib
+
+        module = Path(clock.__file__)
+        self.metadata = dict(version=version("tilexr"), module=str(module),
+                             module_sha256=hashlib.sha256(module.read_bytes()).hexdigest())
         self.group, self.lead_us = group, lead_us
         self.session = clock.Session(rank=group.rank(), world_size=group.size(),
                                      device=torch.npu.current_device(), endpoint=endpoint,

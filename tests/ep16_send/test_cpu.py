@@ -1,4 +1,11 @@
 import copy
+import base64
+import csv
+import hashlib
+import io
+import json
+import struct
+import zipfile
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +20,37 @@ from run import trace_events
 
 
 class WorkloadTest(unittest.TestCase):
+    def test_bundled_wheel(self):
+        vendor = Path(__file__).parent / "vendor/tilexr"
+        provenance = json.loads((vendor / "provenance.json").read_text())
+        wheel = vendor / provenance["wheel"]
+        data = wheel.read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), provenance["sha256"])
+        self.assertEqual(len(data), provenance["bytes"])
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            names = z.namelist()
+            metadata = z.read("tilexr-0.3.0.dist-info/WHEEL").decode()
+            self.assertIn("Tag: cp312-cp312-linux_aarch64", metadata)
+            self.assertFalse(any(n.endswith((".py", ".pyx", ".c", ".cpp", ".h", ".hpp"))
+                                 for n in names))
+            hosts = [n for n in names if n.endswith(".so")]
+            self.assertEqual(len(hosts), 4)
+            self.assertEqual(sum(n.endswith(".o") for n in names), 2)
+            for name in hosts:
+                elf = z.read(name)
+                self.assertEqual(elf[:4], b"\x7fELF")
+                self.assertEqual(struct.unpack_from("<H", elf, 18)[0], 183)
+            records = z.read("tilexr-0.3.0.dist-info/RECORD").decode()
+            for name, digest, size in csv.reader(io.StringIO(records)):
+                if not digest:
+                    continue
+                blob = z.read(name)
+                algorithm, value = digest.split("=", 1)
+                self.assertEqual(algorithm, "sha256")
+                observed = base64.urlsafe_b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+                self.assertEqual(observed, value)
+                self.assertEqual(len(blob), int(size))
+
     def test_reference_route_and_bytes(self):
         model.validate_plan()
         for iteration in (0, 1):
