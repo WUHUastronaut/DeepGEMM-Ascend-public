@@ -16,6 +16,7 @@
 #include <torch/torch.h>
 
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/dispatch_baseline.hpp>
 
 #include "../backends/hccl.hpp"
 #include "../jit/jit.hpp"
@@ -312,6 +313,35 @@ static void register_apis(py::module_& m) {
              py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
+    m.attr("_dispatch_baseline_bytes") = baseline::buffer_bytes;
+    m.def("_dispatch_baseline", [](const SymmBuffer& handle, uint32_t rank, uint64_t epoch,
+                                    const torch::Tensor& trace, const std::function<void()>& before_launch) {
+        const auto& buffer = handle.buffer;
+        const auto& channels = handle.allocation->urma;
+        TORCH_CHECK(epoch && rank < baseline::ranks && handle.buffer_ptrs.size() == baseline::ranks &&
+                    buffer.nbytes() == baseline::buffer_bytes && buffer.is_contiguous() &&
+                    reinterpret_cast<int64_t>(buffer.data_ptr()) == handle.buffer_ptrs[rank] &&
+                    handle.buffer_ptrs[rank] % 512 == 0 && channels && channels->device_channels &&
+                    channels->rank_hosts.size() == baseline::ranks, "Invalid EP64 baseline buffer");
+        for (uint32_t r = 0; r < baseline::ranks; ++r)
+            TORCH_CHECK(channels->rank_hosts[r] == r / baseline::local, "Expected contiguous 8-rank hosts");
+        TORCH_CHECK(trace.scalar_type() == torch::kInt64 && trace.device() == buffer.device() &&
+                    trace.is_contiguous() && trace.numel() == kNumAICores * baseline::trace_width,
+                    "Invalid Dispatch trace");
+        const c10::DeviceGuard guard(buffer.device());
+        deep_jit::ascend::CompilerOptions options;
+        options.extra_bisheng_flags.emplace_back("-std=c++17");
+        const auto kernel = jit->compile("dispatch_baseline", R"(
+#include <deep_gemm/dispatch_baseline.hpp>
+static void __instantiate() {
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::baseline::dispatch_baseline_impl<>);
+}
+)", options);
+        before_launch();
+        jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = kNumAICores},
+                    buffer.data_ptr(), handle.buffer_offsets.data_ptr<int64_t>(), channels->device_channels,
+                    rank, epoch, trace.data_ptr<int64_t>());
+    });
     m.attr("_clock_align_samples") = clock_align::kSamples;
     m.def("_clock_align_warmup", [] {
         clock_align::compile_sync();
