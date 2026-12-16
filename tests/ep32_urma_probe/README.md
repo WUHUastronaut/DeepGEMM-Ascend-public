@@ -76,3 +76,12 @@ Both world sizes send exactly 12 rows / 60 KiB. For EP16 this selects the first
 12 of a peer's 24 BS64/TopK6 route rows, matching the MEM diagnostic rather than
 measuring its complete all-to-all route. Source-row calculation and receive
 slots are checked by CPU tests; all ranks verify received bytes at runtime.
+
+Receiver expectations must use the selected world's route plan, not the default
+32-rank `tokens(peer)` helper. During EP16 adaptation this mismatch falsely
+rejected the payload: rank 8's second row is token 4 at world 16, but token 6
+at world 32. The runner now consumes `plan.source_tokens_by_peer` directly;
+CPU tests validate this plan against the independent BS64/TopK6 route and
+check the 16/32 distinction. Failed rounds also retain a bounded synthetic
+payload mismatch report before cleanup. Earlier failed runs remain NOT_PASS;
+new hardware validation is required before reporting URMA latency.

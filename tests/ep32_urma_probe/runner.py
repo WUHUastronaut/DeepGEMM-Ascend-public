@@ -167,7 +167,7 @@ try:
                 arena.buffer[:SOURCE_BYTES].copy_(torch.from_numpy(data.reshape(-1)).to("npu"))
             reference = np.zeros(BUFFER_BYTES - SOURCE_BYTES, dtype=np.int8)
             if rank == peer:
-                for ordinal, token in enumerate(tokens(peer)):
+                for ordinal, token in enumerate(plan["source_tokens_by_peer"][str(peer)]):
                     reference[ordinal * ROW_BYTES:(ordinal + 1) * ROW_BYTES] = token_payload(0, token, tag)
             ticks.zero_()
             stream.synchronize()
@@ -180,7 +180,16 @@ try:
             stream.synchronize()
             dist.barrier()
             raw = ticks.cpu().tolist()
-            valid = torch.equal(arena.buffer[SOURCE_BYTES:].cpu(), torch.from_numpy(reference))
+            actual = arena.buffer[SOURCE_BYTES:].cpu()
+            valid = torch.equal(actual, torch.from_numpy(reference))
+            if not valid:
+                received = actual.numpy()
+                bad = np.flatnonzero(received != reference)
+                (out / "mismatch.json").write_text(json.dumps(dict(
+                    rank=rank, world=WORLD, peer=peer, worker=worker, lane=lane, iteration=iteration,
+                    mismatched_bytes=int(bad.size), source_tokens=plan["source_tokens_by_peer"][str(peer)],
+                    examples=[dict(offset=int(i), expected=int(reference[i]), actual=int(received[i]))
+                              for i in bad[:8]])))
             active = rank == 0
             own = dict(rank=rank, valid=valid, active=active, reference_cycle=info["reference_cycle"],
                        error_bound_cycles=info["error_bound_cycles"], cycles_per_us=info["cycles_per_us"])

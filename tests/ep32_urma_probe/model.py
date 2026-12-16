@@ -42,6 +42,7 @@ def validate_plan(world=WORLD, targets=None):
     return dict(world=world, bs_per_rank=BS, topk=TOPK, row_bytes=ROW_BYTES,
                 active_senders=1, active_workers_per_sender=1, launched_blocks_per_rank=WORKERS,
                 rows_per_sender=ROWS, bytes_per_sender=ROWS * ROW_BYTES, targets=targets,
+                source_tokens_by_peer={str(peer):tokens(peer,world) for peer in targets},
                 cases=len(targets) * (2 if world == 32 else 1), warmups=2, samples=5, profile_samples=1,
                 workers=[0, 1] if world == 32 else [0],
                 worker_lanes=[1, 0] if world == 32 else [0],

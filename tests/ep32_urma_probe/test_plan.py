@@ -13,6 +13,13 @@ class DestinationPlanTest(unittest.TestCase):
                 reference = [token for token in range(BS) for choice in range(TOPK)
                              if (token * TOPK + choice) % world == peer]
                 self.assertEqual(tokens(peer, world), reference[:ROWS])
+                self.assertEqual(plan["source_tokens_by_peer"][str(peer)], reference[:ROWS])
+
+    def test_ep16_receive_reference_cannot_fall_back_to_ep32_tokens(self):
+        expected = validate_plan(16, [8])["source_tokens_by_peer"]["8"]
+        self.assertEqual(expected[1], 4)
+        self.assertEqual(validate_plan(32, [8])["source_tokens_by_peer"]["8"][1], 6)
+        self.assertNotEqual(expected, tokens(8))
 
     def test_ep16_single_endpoint_is_not_labelled_as_two_width_lanes(self):
         plan = validate_plan(16, list(range(8, 16)))
