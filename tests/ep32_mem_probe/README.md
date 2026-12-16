@@ -7,6 +7,9 @@ using the same double-buffer MTE implementation and 60 KiB per destination as
 the EP16 single-sender control. All 32 ranks participate in HCCL setup,
 TileXR clock calibration, aligned release, and payload verification.
 
+The [32-rank validation](VALIDATION.md) reproduced the local-card 0/4 latency
+split on all three receiving hosts. This MEM-path behavior also occurs at EP32.
+
 Targets 8/12, 16/20 and 24/28 compare local cards 0/4 on all three receiving hosts.
 BS64/TopK6 route inversion uses world size 32; its 12 rows per peer are checked
 against the complete token routing. This is a destination-latency diagnostic,
