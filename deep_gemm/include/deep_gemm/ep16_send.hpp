@@ -75,8 +75,8 @@ __aicore__ inline bool send_urma(__gm__ uint8_t* buf, __gm__ void* channels, uin
     return true;
 }
 
-template <bool Profile>
-__aicore__ inline void send_mem(__gm__ uint8_t* buf, __gm__ int64_t* offsets, Route route,
+template <bool Profile, typename RouteType>
+__aicore__ inline void send_mem(__gm__ uint8_t* buf, __gm__ int64_t* offsets, RouteType route,
                                 Trace<Profile>& trace) {
     __ubuf__ uint8_t data[2 * kBytes];
     auto* dst = layout::SymBuffer::map(buf + route.dst, route.peer, offsets);
