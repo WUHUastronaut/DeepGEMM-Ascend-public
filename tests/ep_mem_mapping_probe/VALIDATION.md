@@ -80,3 +80,34 @@ Green evidence is saved under
 `D:\project\moegaMoePod\benchMark测试\ep-mapping-20261216`, including
 `diagnose-v1.json`. Per-rank incremental samples and six profile traces remain
 under each node's `/dev/shm/ep-mapping-4abdd6b8-v1-nodeN/mapping-run-v1`.
+
+## Reversing the physical direction: the same split at the other receiver
+
+Case `original-mem-58to57-v1` of the direction batch passed. Physical host .58
+sent to each local card of .57, using one sender, one worker, 12 rows / 60 KiB,
+two warmups, five measurements and one profile per target. This case used
+revision `ca9264f1e74a9bc1042224062d81888811d81e5b`; compiled MEM binaries were
+unchanged from the preceding mapping probe. All 16 ranks and 64 rounds per rank
+passed payload, guard and common-reference verification.
+
+| Receiver local card | p50 us | Profiled MTE3 drain us |
+|---|---:|---:|
+| 0 | 4.041 | 1.762 |
+| 1 | 4.162 | 1.851 |
+| 2 | 4.097 | 1.707 |
+| 3 | 4.060 | 1.899 |
+| 4 | 24.354 | 19.874 |
+| 5 | 24.372 | 19.759 |
+| 6 | 24.643 | 19.669 |
+| 7 | 24.453 | 19.541 |
+
+The controller marked interference during this case. Reversing the host roles
+still reproduced the destination-local-card grouping, so it is not specific to
+host .58 being the receiver. The physical mechanism is not established.
+Eight traces and per-rank records are saved under
+`D:\project\moegaMoePod\benchMark测试\transport-direction-20261216\original-mem-58to57-v1`.
+
+The entire original direction batch ended `WAITING_IDLE`, not PASS: its first
+URMA case failed the receiver reference check later corrected in revision
+`8b37b233b275103144ac78492db2892a860a4d5f`; the reverse URMA case did not start
+before its idle wait expired. The successful reverse MEM case remains valid.
