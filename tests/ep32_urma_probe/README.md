@@ -51,3 +51,28 @@ library is installed. Startup waiting has a 150-second timeout.
 Retain per-rank manifests, rounds, shutdown checkpoints and each case's Perfetto
 trace. Compare target-card latency within the same lane; changing worker and
 lane together does not isolate the hardware effect of lane width.
+
+The runner also accepts `--world 16`, explicit `--peers` and
+`--clock-endpoint` / `--clock-domain` for direction and machine comparisons.
+Build each world in its own artifact directory:
+
+```bash
+bash tests/ep32_urma_probe/compile.sh /dev/shm/urma16-artifacts 16
+bash tests/ep32_urma_probe/compile.sh /dev/shm/urma32-artifacts 32
+```
+
+The artifact manifest's world must match the process group. For example, with
+16 ranks, `--peers 8 9 10 11 12 13 14 15` checks every card of the receiving
+host. Rank 0 remains the sole sender; reversing the ordered host list reverses
+the physical direction while preserving its logical role and kernel workload.
+
+EP16 uses the existing single-endpoint URMA backend (first UBC_CTP link), worker
+0 and lane 0. Its endpoint is not labelled as a 6-port or 2-port lane because
+this backend does not select by bandwidth coefficient. EP32 retains the two
+bandwidth-selected endpoint lanes and workers 0/1. Compare cards within the
+same world, lane and software environment.
+
+Both world sizes send exactly 12 rows / 60 KiB. For EP16 this selects the first
+12 of a peer's 24 BS64/TopK6 route rows, matching the MEM diagnostic rather than
+measuring its complete all-to-all route. Source-row calculation and receive
+slots are checked by CPU tests; all ranks verify received bytes at runtime.

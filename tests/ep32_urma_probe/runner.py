@@ -12,13 +12,20 @@ from pathlib import Path
 import statistics
 import time
 
-from model import (WORLD, BS, ROW_BYTES, ROWS, WORKERS, WORDS, SOURCE_BYTES,
+from model import (BS, ROW_BYTES, ROWS, WORKERS, WORDS, SOURCE_BYTES,
                    BUFFER_BYTES, TARGETS, tokens, validate_plan)
 
 parser = argparse.ArgumentParser()
+parser.add_argument("--world", type=int, choices=[16, 32], default=32)
+parser.add_argument("--peers", nargs="+", type=int)
+parser.add_argument("--clock-endpoint")
+parser.add_argument("--clock-domain", type=int, default=100)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--artifacts", type=Path, required=True)
 args = parser.parse_args()
+WORLD = args.world
+plan = validate_plan(WORLD, args.peers)
+selected_peers = plan["targets"]
 rank = int(os.environ["RANK"])
 local = int(os.environ["LOCAL_RANK"])
 out = args.output / ("rank%02d" % rank)
@@ -65,6 +72,8 @@ def gather(value):
 
 
 root = args.artifacts.resolve()
+deployment = json.loads((root / "manifest.json").read_text())
+assert deployment["world"] == WORLD, "kernel world does not match process group"
 comm = group._get_backend(torch.device("npu", local)).get_hccl_comm_name(rank)
 checkpoint("arena_initializing")
 arena = _C.SymmBuffer(rank, WORLD, comm, BUFFER_BYTES)
@@ -86,16 +95,17 @@ rc = lib.ep32_urma_open(str(root / "perf.o").encode(), str(root / "profile.o").e
 assert rc == 0, "ACL binary load rc=" + str(rc)
 checkpoint("clock_initializing")
 session = clock.Session(rank=rank, world_size=WORLD, device=local,
-                        endpoint=os.environ.get("MASTER_ADDR", "7.248.102.57") + ":49754", domain=100,
+                        endpoint=args.clock_endpoint or os.environ.get("MASTER_ADDR", "7.248.102.57") + ":49754",
+                        domain=args.clock_domain,
                         transport="memory", timeout_ms=15000)
-plan = validate_plan()
 manifest = dict(plan=plan, clock_package=version("tilexr"),
                 clock_module_sha256=hashlib.sha256(Path(clock.__file__).read_bytes()).hexdigest(),
                 rank=rank, actual_world=dist.get_world_size(),
                 native_peer_count=len(arena.buffer_ptrs), transport="urma",
-                lanes=dict(lane0_bw_coeff=6, lane1_bw_coeff=2), owners_per_lane=32,
-                jetty_layout="combine_lane(worker, rank, 32)", batches=[8, 4],
-                deployment=json.loads((root / "manifest.json").read_text()))
+                lanes=dict(lane0_bw_coeff=6, lane1_bw_coeff=2) if WORLD == 32 else dict(lane0_bw_coeff=None),
+                endpoint_selection=plan["endpoint_selection"], owners_per_lane=32,
+                jetty_layout="combine_lane(worker, rank, %d)" % WORLD, batches=[8, 4],
+                deployment=deployment)
 (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
 stream = torch.npu.current_stream()
 summary = []
@@ -143,8 +153,8 @@ def profile_trace(raw, info, peer, worker, lane):
 
 
 try:
-    for peer, worker in [(p, w) for p in TARGETS for w in [0, 1]]:
-        lane = 1 if worker == 0 else 0
+    for peer, worker in [(p, w) for p in selected_peers for w in plan["workers"]]:
+        lane = 1 if WORLD == 32 and worker == 0 else 0
         case = "peer%02d-lane%d" % (peer, lane)
         measured = []
         for iteration in range(8):
@@ -195,7 +205,7 @@ try:
                 (out / (case + ".perfetto.json")).write_text(json.dumps(trace))
                 (out / (case + "-profile.json")).write_text(json.dumps(
                     dict(global_us=duration, cq_wait_us=cq_wait / info["cycles_per_us"], clock=info, ticks=raw[worker])))
-        result = dict(case=case, worker=worker, lane=lane, bw_coeff=2 if lane == 1 else 6,
+        result = dict(case=case, worker=worker, lane=lane, bw_coeff=(2 if lane == 1 else 6) if WORLD == 32 else None,
                       peer=peer, target_node=peer // 8, target_local_device=peer % 8,
                       senders=1, workers_per_sender=1, bytes_per_sender=61440,
                       samples=len(measured), p50_us=statistics.median(measured),
@@ -218,7 +228,7 @@ finally:
     checkpoint("group_closing")
     dist.destroy_process_group()
     checkpoint("closed")
-if len(summary) == 12:
+if len(summary) == plan["cases"]:
     assert close_rc == 0
     (out / "summary.json").write_text(json.dumps(summary))
     if rank == 0:

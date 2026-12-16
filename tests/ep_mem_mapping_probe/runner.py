@@ -20,11 +20,17 @@ from tilexr_domain import TileXRDomain
 parser = argparse.ArgumentParser()
 parser.add_argument("--world", type=int, choices=[16, 32], default=16)
 parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES[:-1])
+parser.add_argument("--peers", nargs="+", type=int)
+parser.add_argument("--clock-endpoint")
+parser.add_argument("--clock-domain", type=int, default=100)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--artifacts", type=Path, required=True)
 args = parser.parse_args()
 assert len(args.modes) == len(set(args.modes)), "duplicate modes would overwrite case artifacts"
 WORLD = args.world
+selected_peers = args.peers if args.peers is not None else targets(WORLD)
+assert selected_peers and len(selected_peers) == len(set(selected_peers))
+assert all(8 <= peer < WORLD for peer in selected_peers), "select remote targets for rank 0"
 rank = int(os.environ["RANK"])
 local = int(os.environ["LOCAL_RANK"])
 out = args.output / ("rank%02d" % rank)
@@ -72,10 +78,11 @@ tilexr_domain = None
 offsets = arena = None
 checkpoint("clock_initializing")
 session = clock.Session(rank=rank, world_size=WORLD, device=local,
-                        endpoint=os.environ.get("MASTER_ADDR", "7.248.102.57") + ":49778", domain=100,
+                        endpoint=args.clock_endpoint or os.environ.get("MASTER_ADDR", "7.248.102.57") + ":49778",
+                        domain=args.clock_domain,
                         transport="memory", timeout_ms=15000)
 manifest = dict(world=WORLD, bs=BS, topk=6, rows=ROWS, bytes_per_sender=ROWS * ROW_BYTES,
-                active_senders=1, active_workers=1, modes=args.modes,
+                active_senders=1, active_workers=1, modes=args.modes, targets=selected_peers,
                 clock_package=version("tilexr"),
                 clock_module_sha256=hashlib.sha256(Path(clock.__file__).read_bytes()).hexdigest(),
                 rank=rank, actual_world=dist.get_world_size(), native_peer_count=len(exact.buffer_ptrs),
@@ -158,7 +165,7 @@ try:
                             peer_logical_low21=[(p + r * stride) & 0x1fffff for r, p in enumerate(mapped)],
                             peer_table_sha256=hashlib.sha256(json.dumps(list(mapped)).encode()).hexdigest()))
         (out / "layouts.json").write_text(json.dumps(layouts, indent=2))
-        for peer in targets(WORLD):
+        for peer in selected_peers:
             measured = []
             for iteration in range(8):
                 profile = iteration == 7
@@ -253,7 +260,7 @@ finally:
     checkpoint("group_closing")
     dist.destroy_process_group()
     checkpoint("closed")
-if len(summary) == len(args.modes) * len(targets(WORLD)):
+if len(summary) == len(args.modes) * len(selected_peers):
     assert close_rc == 0
     (out / "summary.json").write_text(json.dumps(summary))
     if rank == 0:

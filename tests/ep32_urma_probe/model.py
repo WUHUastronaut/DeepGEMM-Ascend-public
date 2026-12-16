@@ -8,8 +8,8 @@ BUFFER_BYTES = (BS + 192) * ROW_BYTES
 TARGETS = [8, 12, 16, 20, 24, 28]
 
 
-def tokens(peer):
-    return [(peer + ordinal * WORLD) // TOPK for ordinal in range(ROWS)]
+def tokens(peer, world=WORLD):
+    return [(peer + ordinal * world) // TOPK for ordinal in range(ROWS)]
 
 
 def payload(sender, token, iteration):
@@ -17,11 +17,20 @@ def payload(sender, token, iteration):
                   iteration * 23) % 127 + 1 for byte in range(ROW_BYTES))
 
 
-def validate_plan():
-    reference = Counter((peer, token) for token in range(BS)
-                        for peer in [(token * TOPK + choice) % WORLD for choice in range(TOPK)])
-    inverse = Counter((peer, token) for peer in range(WORLD) for token in tokens(peer))
-    assert reference == inverse and all(len(set(tokens(peer))) == ROWS for peer in range(WORLD))
+def validate_plan(world=WORLD, targets=None):
+    assert world in (16, 32)
+    targets = list(targets) if targets is not None else (TARGETS if world == 32 else [8, 12])
+    assert targets and len(targets) == len(set(targets)) and all(8 <= p < world for p in targets)
+    full_routes = {peer: [] for peer in range(world)}
+    for token in range(BS):
+        for choice in range(TOPK):
+            full_routes[(token * TOPK + choice) % world].append(token)
+    # Keep 12 rows / 60 KiB at either world size. EP16 samples the first half
+    # of each peer's 24-row route; this is a matched P2P diagnostic.
+    reference = Counter((peer, token) for peer in range(world)
+                        for token in full_routes[peer][:ROWS])
+    inverse = Counter((peer, token) for peer in range(world) for token in tokens(peer, world))
+    assert reference == inverse and all(len(set(tokens(peer, world))) == ROWS for peer in range(world))
     for senders in [1, 8]:
         covered = set()
         for sender in range(senders):
@@ -30,11 +39,14 @@ def validate_plan():
                 assert SOURCE_BYTES <= offset < offset + ROW_BYTES <= BUFFER_BYTES
                 assert offset not in covered
                 covered.add(offset)
-    return dict(world=WORLD, bs_per_rank=BS, topk=TOPK, row_bytes=ROW_BYTES,
+    return dict(world=world, bs_per_rank=BS, topk=TOPK, row_bytes=ROW_BYTES,
                 active_senders=1, active_workers_per_sender=1, launched_blocks_per_rank=WORKERS,
-                rows_per_sender=ROWS, bytes_per_sender=ROWS * ROW_BYTES, targets=TARGETS,
-                cases=12, warmups=2, samples=5, profile_samples=1,
-                workers=[0, 1], worker_lanes=[1, 0], lane_bw_coeffs=[6, 2],
+                rows_per_sender=ROWS, bytes_per_sender=ROWS * ROW_BYTES, targets=targets,
+                cases=len(targets) * (2 if world == 32 else 1), warmups=2, samples=5, profile_samples=1,
+                workers=[0, 1] if world == 32 else [0],
+                worker_lanes=[1, 0] if world == 32 else [0],
+                lane_bw_coeffs=[6, 2] if world == 32 else None,
+                endpoint_selection="bandwidth coefficient 6/2" if world == 32 else "first UBC_CTP link",
                 measurement="matched URMA destination/lane probe, not full all-to-all bandwidth")
 
 

@@ -83,3 +83,9 @@ The 65-byte IPC export key is opaque. Preserve `ctypes` buffer `.raw` bytes and
 exchange them as bytes through `all_gather_object`; ASCII decoding fails on
 valid keys, while `.value` can truncate embedded NUL bytes. The regression test
 covers binary-key exchange, import and importer-before-exporter close ordering.
+
+For receiver-card and direction comparisons, use `--peers` to list remote ranks
+and `--clock-endpoint` / `--clock-domain` to isolate the clock service. In a
+16-rank run, `--peers 8 9 10 11 12 13 14 15 --modes hccl_exact` tests every
+card of the receiving host. Swap the ordered host list to reverse direction;
+the single sender remains logical rank 0 and still sends 12 rows / 60 KiB.
