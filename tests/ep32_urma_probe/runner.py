@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import ctypes as ct
 from datetime import timedelta
+import faulthandler
 import hashlib
 from importlib.metadata import version
 import json
@@ -37,8 +38,21 @@ from deep_gemm import _C
 from tilexr import clock
 
 assert int(os.environ["WORLD_SIZE"]) == WORLD and int(os.environ["LOCAL_WORLD_SIZE"]) == 8
+checkpoint("startup_joining")
+startup_store = dist.TCPStore(os.environ["MASTER_ADDR"], int(os.environ["MASTER_PORT"]) + 1,
+                             WORLD, rank == 0, timeout=timedelta(seconds=150))
 checkpoint("device_initializing")
+faulthandler.dump_traceback_later(45, repeat=False)
 torch.npu.set_device(local)
+faulthandler.cancel_dump_traceback_later()
+startup_store.set("ready/%d" % rank, json.dumps(dict(rank=rank, local_device=local, time=time.time())))
+checkpoint("device_ready_waiting")
+startup_store.wait(["ready/%d" % r for r in range(WORLD)])
+ready = [json.loads(startup_store.get("ready/%d" % r)) for r in range(WORLD)]
+assert [r["rank"] for r in ready] == list(range(WORLD))
+assert all(r["local_device"] == r["rank"] % 8 for r in ready)
+(out / "startup.json").write_text(json.dumps(dict(device_ready=ready,
+    inherited_ld_preload=os.environ.get("LD_PRELOAD")), indent=2))
 checkpoint("hccl_initializing")
 dist.init_process_group("hccl", timeout=timedelta(seconds=120))
 group = dist.group.WORLD
@@ -72,7 +86,7 @@ rc = lib.ep32_urma_open(str(root / "perf.o").encode(), str(root / "profile.o").e
 assert rc == 0, "ACL binary load rc=" + str(rc)
 checkpoint("clock_initializing")
 session = clock.Session(rank=rank, world_size=WORLD, device=local,
-                        endpoint=os.environ.get("MASTER_ADDR", "7.248.102.57") + ":49752", domain=100,
+                        endpoint=os.environ.get("MASTER_ADDR", "7.248.102.57") + ":49754", domain=100,
                         transport="memory", timeout_ms=15000)
 plan = validate_plan()
 manifest = dict(plan=plan, clock_package=version("tilexr"),
