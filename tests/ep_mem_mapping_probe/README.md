@@ -12,10 +12,13 @@ workspace + 4 MiB flags + 1 MiB padding + a 512-byte barrier slot. The reference
 is TileXR revision `59d0a90dd38263fde5dac5b374dd8990bf3e8d2f`, files
 `src/comm/tilexr_peer_memory_layout.h` and `src/comm/tilexr_comm.cpp`.
 
-This probe implements that address-layout contract independently. Business data
+The layout controls implement that address-layout contract independently. Business data
 keeps its existing 1280 KiB view; unused allocation bytes are guards. It does not
 link TileXR communication source or reproduce its complete EP data layout.
-TileXR 0.3.0 remains the independent clock provider.
+The additional `tilexr_domain` mode directly calls the actual TileXR 0.3.0
+memory-only domain, using its returned logical peer addresses without another
+rank offset. The pinned-library ABI and verification boundary are documented in
+[TILEXR_ABI.md](TILEXR_ABI.md). TileXR also provides the separate clock domain.
 
 | Mode | Allocation/mapping | Allocation bytes | Logical-window offset |
 |---|---|---:|---|
@@ -24,6 +27,7 @@ TileXR 0.3.0 remains the independent clock provider.
 | hccl_shifted | Same padded HCCL allocation/mapping | 13 MiB + 512 | rank × 1024 |
 | ipc_padded | Dedicated ACL allocation and IPC mapping | 13 MiB + 512 | 0 |
 | ipc_shifted | Same dedicated IPC allocation/mapping | 13 MiB + 512 | rank × 1024 |
+| tilexr_domain | Actual vendored TileXR memory-only runtime | Runtime owned | Already applied by TileXR |
 
 The kernel receives the local logical pointer and
 `remote_logical[peer] - local_logical`. Adding a peer offset without shifting the
@@ -35,9 +39,12 @@ the performance difference.
 
 Run the 16-rank case on the original two hosts first. Rank 0 sends to ranks 8/12
 (receiving local cards 0/4), with 2 warmups, 5 measurements and 1 profile per
-mode/target: 10 cases and 80 rounds per rank. `--world 32` additionally tests
-16/20 and 24/28, requiring four hosts. All ranks check the entire allocation,
-including source bytes, receive holes and guards. Each round has fresh payload
+mode/target: the default five controls give 10 cases and 80 rounds per rank.
+For the direct foundation comparison pass `--modes hccl_exact tilexr_domain`: four
+cases and 32 rounds per rank. `--world 32` additionally tests
+16/20 and 24/28, requiring four hosts. All ranks check source bytes, receive holes and guards. The layout controls
+check the entire allocation; the direct TileXR mode checks only its business
+view plus a 4096-byte guard, preserving runtime metadata. Each round has fresh payload
 initialization, TileXR calibration, a common release reference and MTE3 drain.
 Allocation, initialization, IPC setup, verification and cleanup are outside the
 kernel interval. A candidate only counts as an improvement if the baseline split
@@ -60,7 +67,9 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
   --artifacts /dev/shm/mem-mapping-artifacts --output /dev/shm/mem-mapping-results
 ```
 
-The clock endpoint uses MASTER_ADDR:49774 and domain 100 (actual port 49874).
+The clock endpoint uses MASTER_ADDR:49778 and domain 100 (actual port 49878).
+The direct TileXR data domain uses MASTER_ADDR:49776 and domain 101 (actual port
+49877).
 Use an idle-gated, bounded run and a fresh output directory. Do not replace
 production allocations until hardware measurements validate a candidate.
 
@@ -69,3 +78,8 @@ finish closing before the exporter closes its key, and only then is the owner
 allocation freed. Mixing `aclrtIpcMemImportByKey` with a pointer-based close API
 does not establish that contract. Partial or failed runs remain NOT_PASS even
 when individual completed measurements passed.
+
+The 65-byte IPC export key is opaque. Preserve `ctypes` buffer `.raw` bytes and
+exchange them as bytes through `all_gather_object`; ASCII decoding fails on
+valid keys, while `.value` can truncate embedded NUL bytes. The regression test
+covers binary-key exchange, import and importer-before-exporter close ordering.

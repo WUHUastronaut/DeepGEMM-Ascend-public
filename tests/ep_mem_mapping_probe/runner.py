@@ -14,11 +14,12 @@ import time
 from model import (BS, ROW_BYTES, ROWS, WORKERS, WORDS, WINDOW_BYTES,
                    DOMAIN_BYTES, MODES, logical_mapping, source_tokens, targets)
 from memory import Native, IndependentIPC
+from tilexr_domain import TileXRDomain
 
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--world", type=int, choices=[16, 32], default=16)
-parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
+parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES[:-1])
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--artifacts", type=Path, required=True)
 args = parser.parse_args()
@@ -67,10 +68,11 @@ handle = ct.c_void_p()
 native("open", str(root / "perf.o").encode(), str(root / "profile.o").encode(), ct.byref(handle))
 ticks = torch.empty((WORKERS, WORDS), dtype=torch.int64, device="npu")
 ipc = None
+tilexr_domain = None
 offsets = arena = None
 checkpoint("clock_initializing")
 session = clock.Session(rank=rank, world_size=WORLD, device=local,
-                        endpoint=os.environ.get("MASTER_ADDR", "7.248.102.57") + ":49774", domain=100,
+                        endpoint=os.environ.get("MASTER_ADDR", "7.248.102.57") + ":49778", domain=100,
                         transport="memory", timeout_ms=15000)
 manifest = dict(world=WORLD, bs=BS, topk=6, rows=ROWS, bytes_per_sender=ROWS * ROW_BYTES,
                 active_senders=1, active_workers=1, modes=args.modes,
@@ -131,7 +133,14 @@ try:
     for mode in args.modes:
         checkpoint("domain_preparing", mode=mode)
         stride = 1024 if mode.endswith("shifted") else 0
-        if mode.startswith("ipc"):
+        if mode == "tilexr_domain":
+            if tilexr_domain is None:
+                tilexr_domain = TileXRDomain(Path(clock.__file__).parent / "lib/libtile-comm.so",
+                    rank, WORLD, os.environ["MASTER_ADDR"] + ":49776", domain=101)
+            # These are already logical pointers from TileXR. Do not shift again.
+            raw_pointer, mapped = tilexr_domain.local, tilexr_domain.peers
+            capacity = WINDOW_BYTES + 4096
+        elif mode.startswith("ipc"):
             if ipc is None:
                 ipc = IndependentIPC(native, gather, rank, local, DOMAIN_BYTES)
             raw_pointer, mapped, capacity = ipc.raw, ipc.mapped, ipc.capacity
@@ -140,8 +149,12 @@ try:
             raw_pointer, mapped, capacity = arena.buffer.data_ptr(), arena.buffer_ptrs, arena.buffer.nbytes
         local_pointer, deltas = logical_mapping(raw_pointer, mapped, rank, stride, capacity)
         offsets = torch.tensor(deltas, dtype=torch.int64, device="npu")
-        layouts.append(dict(mode=mode, stride=stride, allocation_bytes=capacity,
-                            local_raw_low21=raw_pointer & 0x1fffff, local_logical_low21=local_pointer & 0x1fffff,
+        layouts.append(dict(mode=mode, stride=stride, verification_bytes=capacity,
+                            allocation_bytes=None if mode == "tilexr_domain" else capacity,
+                            domain_owner="TileXR" if mode == "tilexr_domain" else "probe/HCCL",
+                            guard_scope="logical window plus 4096 bytes" if mode == "tilexr_domain" else "whole allocation",
+                            tilexr_library_sha256=tilexr_domain.library_sha256 if mode == "tilexr_domain" else None,
+                            local_view_low21=raw_pointer & 0x1fffff, local_logical_low21=local_pointer & 0x1fffff,
                             peer_logical_low21=[(p + r * stride) & 0x1fffff for r, p in enumerate(mapped)],
                             peer_table_sha256=hashlib.sha256(json.dumps(list(mapped)).encode()).hexdigest()))
         (out / "layouts.json").write_text(json.dumps(layouts, indent=2))
@@ -201,7 +214,8 @@ try:
                     (out / ("%s-peer%02d.perfetto.json" % (mode, peer))).write_text(json.dumps(trace))
                     (out / ("%s-peer%02d-profile.json" % (mode, peer))).write_text(json.dumps(
                         dict(global_us=duration, mte3_drain_us=drain / info["cycles_per_us"], clock=info, ticks=raw[0])))
-            result = dict(mode=mode, stride=stride, allocation_bytes=capacity, peer=peer, target_node=peer // 8, target_local_device=peer % 8,
+            result = dict(mode=mode, stride=stride, verification_bytes=capacity,
+                          allocation_bytes=None if mode == "tilexr_domain" else capacity, peer=peer, target_node=peer // 8, target_local_device=peer % 8,
                           senders=1, workers_per_sender=1, bytes_per_sender=61440,
                           samples=len(measured), p50_us=statistics.median(measured),
                           min_us=min(measured), max_us=max(measured), status="PASS")
@@ -214,6 +228,13 @@ try:
         dist.barrier()
         ipc.close()
         ipc = None
+    if tilexr_domain is not None:
+        checkpoint("tilexr_domain_closing")
+        stream.synchronize()
+        dist.barrier()
+        tilexr_domain.close()
+        tilexr_domain = None
+        dist.barrier()
     checkpoint("measurements_complete")
     (out / "measurement-summary.json").write_text(json.dumps(summary))
 except Exception as exc:
@@ -222,6 +243,9 @@ except Exception as exc:
 finally:
     checkpoint("kernel_closing")
     torch.npu.synchronize()
+    if tilexr_domain is not None:
+        tilexr_domain.close()
+        tilexr_domain = None
     close_rc = native.lib.epmap_close(handle)
     checkpoint("clock_closing", kernel_close_rc=close_rc)
     session.close()

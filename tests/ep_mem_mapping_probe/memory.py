@@ -34,8 +34,9 @@ class IndependentIPC:
         assert 0 <= sdid.value < (1 << 32)
         key = ct.create_string_buffer(65)
         native('export', self.raw, capacity, key, len(key))
-        self.key = key.value
-        self.rows = gather(dict(rank=rank, pid=pid.value, sdid=sdid.value, key=self.key.decode('ascii')))
+        # The fixed-size key is opaque and may contain NUL and non-ASCII bytes.
+        self.key = key.raw
+        self.rows = gather(dict(rank=rank, pid=pid.value, sdid=sdid.value, key=self.key))
         assert [row['rank'] for row in self.rows] == list(range(len(self.rows)))
         for row in self.rows:
             if row['rank'] != rank:
@@ -46,14 +47,14 @@ class IndependentIPC:
         for row in self.rows:
             if row['rank'] != rank:
                 pointer = ct.c_void_p()
-                native('import', row['key'].encode('ascii'), ct.byref(pointer))
+                native('import', row['key'], ct.byref(pointer))
                 assert pointer.value
                 self.mapped[row['rank']] = pointer.value
 
     def close(self):
         # ACL imports and the export must be closed by key, importers first.
         # Do not mix this lifecycle with rtIpcCloseMemory(pointer).
-        codes = [self.native.lib.epmap_ipc_close(row['key'].encode('ascii'))
+        codes = [self.native.lib.epmap_ipc_close(row['key'])
                  for row in self.rows if row['rank'] != self.rank]
         assert all(not any(row) for row in self.gather(codes)), 'IPC importer close failed'
         code = self.native.lib.epmap_ipc_close(self.key)

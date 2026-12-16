@@ -5,7 +5,7 @@ EXTRA_BYTES = 1024 * 1024
 # Reference memory-only domain: 8 MiB workspace, 4 MiB flags, 1 MiB padding,
 # and a 512-byte barrier slot. Our business view uses only WINDOW_BYTES.
 DOMAIN_BYTES = 13 * 1024 * 1024 + 512
-MODES = ['hccl_exact', 'hccl_padded', 'hccl_shifted', 'ipc_padded', 'ipc_shifted']
+MODES = ['hccl_exact', 'hccl_padded', 'hccl_shifted', 'ipc_padded', 'ipc_shifted', 'tilexr_domain']
 
 
 def logical_mapping(raw, mapped, rank, stride, allocation_bytes):
