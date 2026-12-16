@@ -302,6 +302,10 @@ static void register_apis(py::module_& m) {
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
+        .def_property_readonly("_urma_channel_ptr", [](const SymmBuffer& handle) {
+            TORCH_CHECK(handle.allocation->urma != nullptr, "prepare URMA channels first");
+            return reinterpret_cast<uintptr_t>(handle.allocation->urma->device_channels);
+        })
         .def("_prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);

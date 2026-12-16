@@ -39,15 +39,15 @@ struct Trace {
     }
 };
 
-template <bool Profile>
+template <bool Profile, uint32_t NumRanks = 16, typename RouteType>
 __aicore__ inline bool send_urma(__gm__ uint8_t* buf, __gm__ void* channels, uint32_t rank,
-                                uint32_t worker, Route route, Trace<Profile>& trace) {
+                                uint32_t worker, RouteType route, Trace<Profile>& trace) {
     // Use raw UB storage as in the native communication kernel. State's
     // implicit C++ constructor has no UB address-space specialization.
-    __ubuf__ uint64_t state_words[sizeof(urma::State<16>) / sizeof(uint64_t)];
-    auto* state = reinterpret_cast<__ubuf__ urma::State<16>*>(state_words);
+    __ubuf__ uint64_t state_words[sizeof(urma::State<NumRanks>) / sizeof(uint64_t)];
+    auto* state = reinterpret_cast<__ubuf__ urma::State<NumRanks>*>(state_words);
     __ubuf__ uint64_t wqes[2 * 9 * 8];
-    urma::Jetty<16, 2, 9, kStage> jetty(state, wqes, channels, rank, worker);
+    urma::Jetty<NumRanks, 2, 9, kStage> jetty(state, wqes, channels, rank, worker);
     if (!jetty.has_peer(route.peer) || state->sq_depth < kRows + 4 ||
         state->cq_depth < 2 || state->completed != state->completions)
         return false;

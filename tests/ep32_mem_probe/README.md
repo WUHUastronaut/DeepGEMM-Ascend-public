@@ -9,6 +9,8 @@ TileXR clock calibration, aligned release, and payload verification.
 
 The [32-rank validation](VALIDATION.md) reproduced the local-card 0/4 latency
 split on all three receiving hosts. This MEM-path behavior also occurs at EP32.
+The [URMA comparison](../ep32_urma_probe/README.md) tests both EP32 URMA lanes
+against the same destinations and payload size.
 
 Targets 8/12, 16/20 and 24/28 compare local cards 0/4 on all three receiving hosts.
 BS64/TopK6 route inversion uses world size 32; its 12 rows per peer are checked
