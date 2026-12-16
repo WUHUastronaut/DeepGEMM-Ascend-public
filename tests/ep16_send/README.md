@@ -16,7 +16,8 @@
 URMA 复用 DeepGEMM Jetty 与 HCCL/Hcomm 建链，两个 UB WQE stage，每门铃最多
 8 个 WRITE，批末最后一个 WRITE 请求 CQE，最终排空 CQ。固定每核只有 12 个 WRITE，
 启动前检查 SQ 容量，无 SQ 空间等待循环。MEM 复用 SymmBuffer 映射与原生
-MTE2/MTE3，两槽 UB 流水。未使用 TileXR 的数据传输底座。
+MTE2/MTE3，12 行（60 KiB）全部常驻独立 UB 槽，消除 MTE3→MTE2 credit 等待，
+每批 4 行聚拢后合并为单次 20 KiB 连续 MTE3 写入（共 3 批）。未使用 TileXR 的数据传输底座。
 
 ## 时钟与发行包
 
@@ -73,7 +74,7 @@ memory 后端通过平台提供的跨机 memory 能力校准，在该 POD 上需
 
 Performance 每核只记录起止两个时间戳。Profile 增加阶段边界，分别记录初始化、
 WQE buffer 等待、WQE 构造、SQ copy 下发、SQ copy 完成等待、doorbell、CQ 等待，
-以及 MEM 的 UB credit、MTE2 下发、MTE2→MTE3 依赖、MTE3 下发、尾部排空。
+以及 MEM 的 3 批 MTE2 下发、MTE2→MTE3 依赖、20 KiB MTE3 下发、尾部排空。
 门铃阶段包含 SQ head 更新与内存屏障。MTE2→MTE3 的时间线依赖允许管线异步执行，
 这些阶段描述软件提交边界，无法单靠时间戳推算独立硬件搬运忙时。
 不为打点添加额外强制同步。

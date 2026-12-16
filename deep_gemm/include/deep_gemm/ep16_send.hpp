@@ -8,7 +8,9 @@
 
 namespace deep_gemm::ep16_send {
 constexpr uint32_t kWorkers = 16, kRows = 12, kBytes = 5120, kWords = 64;
+constexpr uint32_t kMemBatchRows = 4, kMemBatches = kRows / kMemBatchRows;
 constexpr uint32_t kBufferBytes = (64 + kWorkers * kRows) * kBytes;
+static_assert(kRows % kMemBatchRows == 0);
 
 // Two workers per peer, rotated across senders. The receive slab is indexed by
 // source slot, then by the route's ordinal within this destination.
@@ -27,7 +29,7 @@ struct Route {
 #if DG_DEVICE_CODE
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kStage{0}, kRetire{2};
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kReady{0};
-constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kFree{0};
+static_assert(kMemBatches <= kNumPipeEvents);
 
 template <bool Profile>
 struct Trace {
@@ -78,22 +80,24 @@ __aicore__ inline bool send_urma(__gm__ uint8_t* buf, __gm__ void* channels, uin
 template <bool Profile>
 __aicore__ inline void send_mem(__gm__ uint8_t* buf, __gm__ int64_t* offsets, Route route,
                                 Trace<Profile>& trace) {
-    __ubuf__ uint8_t data[2 * kBytes];
+    // Keep all 12 rows (60 KiB) in disjoint UB slots to avoid MTE3->MTE2 stalls,
+    // and merge each 4 contiguous destination rows into one 20 KiB MTE3 burst.
+    __ubuf__ uint8_t data[kRows * kBytes];
     auto* dst = layout::SymBuffer::map(buf + route.dst, route.peer, offsets);
-    notify<PIPE_MTE3, PIPE_MTE2, 2>(kFree);
     trace.next();
-    for (uint32_t i = 0; i < kRows; ++i) {
-        const auto slot = i % 2;
-        auto* ub = data + slot * kBytes;
-        wait<PIPE_MTE3, PIPE_MTE2>(kFree, slot);
+    #pragma unroll
+    for (uint32_t b = 0; b < kMemBatches; ++b) {
+        const uint32_t row_base = b * kMemBatchRows;
+        #pragma unroll
+        for (uint32_t r = 0; r < kMemBatchRows; ++r)
+            copy_gm_to_ub(data + (row_base + r) * kBytes, buf + route.src(row_base + r),
+                          1, kBytes, kBytes);
+        notify<PIPE_MTE2, PIPE_MTE3>(kReady, b);
         trace.next();
-        copy_gm_to_ub(ub, buf + route.src(i), 1, kBytes, kBytes);
-        notify<PIPE_MTE2, PIPE_MTE3>(kReady, slot);
+        wait<PIPE_MTE2, PIPE_MTE3>(kReady, b);
         trace.next();
-        wait<PIPE_MTE2, PIPE_MTE3>(kReady, slot);
-        trace.next();
-        copy_ub_to_gm(dst + i * kBytes, ub, 1, kBytes, kBytes);
-        notify<PIPE_MTE3, PIPE_MTE2>(kFree, slot);
+        copy_ub_to_gm(dst + row_base * kBytes, data + row_base * kBytes,
+                      1, kMemBatchRows * kBytes, kMemBatchRows * kBytes);
         trace.next();
     }
     notify<PIPE_MTE3, PIPE_S>(kRetire);

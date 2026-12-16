@@ -114,7 +114,7 @@ int main() {
         for mode, count in model.CASES.items():
             ticks = []
             for worker in range(16):
-                n = 11 if worker < count else 49
+                n = 11 if worker < count else 10
                 ticks.append([100, 1000, *range(101, 101 + n), *([0] * (62 - n))])
             events = trace_events(ticks, 0, mode,
                                   dict(offset_cycles=10, reference_cycle=50))
@@ -127,7 +127,7 @@ int main() {
                 trace_events(ticks, 0, mode, dict(offset_cycles=0, reference_cycle=0))
 
     def test_perfetto_thread_ids_are_unique_nonzero_and_separate_from_pids(self):
-        ticks = [[100, 1000, *range(101, 150), *([0] * 13)] for _ in range(16)]
+        ticks = [[100, 1000, *range(101, 111), *([0] * 52)] for _ in range(16)]
         tracks = set()
         for rank in range(16):
             events = trace_events(ticks, rank, "mem",

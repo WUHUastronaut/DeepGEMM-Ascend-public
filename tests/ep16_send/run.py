@@ -27,9 +27,8 @@ def trace_events(ticks, rank, mode, info):
                            "SQ_COPY_WAIT", "DOORBELL"]
             labels += ["CQ_WAIT"]
         else:
-            for _ in range(12):
-                labels += ["UB_CREDIT_WAIT", "MTE2_ISSUE", "MTE2_TO_MTE3_WAIT",
-                           "MTE3_ISSUE"]
+            for _ in range(3):
+                labels += ["MTE2_ISSUE", "MTE2_TO_MTE3_WAIT", "MTE3_ISSUE"]
             labels += ["MTE3_DRAIN"]
         count = len(labels) - 1
         boundaries = [lane[0], *lane[2:2 + count], lane[1]]
