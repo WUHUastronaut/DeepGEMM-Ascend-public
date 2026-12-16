@@ -70,7 +70,7 @@ rc = lib.ep32_probe_open(str(root / "perf.o").encode(), str(root / "profile.o").
 assert rc == 0, "ACL binary load rc=" + str(rc)
 checkpoint("clock_initializing")
 session = clock.Session(rank=rank, world_size=WORLD, device=local,
-                        endpoint="7.248.102.57:49732", domain=100,
+                        endpoint=os.environ.get("MASTER_ADDR", "7.248.102.57") + ":49732", domain=100,
                         transport="memory", timeout_ms=15000)
 plan = validate_plan()
 manifest = dict(plan=plan, clock_package=version("tilexr"),

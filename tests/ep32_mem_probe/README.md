@@ -42,6 +42,6 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
   --output /dev/shm/ep32-probe-results
 ```
 
-The clock control endpoint is 7.248.102.57:49732 with domain 100 (actual port
-49832). Verify that ports and devices are available before launch. All 32 ranks
+The clock control endpoint follows MASTER_ADDR at port 49732, with domain 100
+(actual port 49832). Verify that ports and devices are available before launch. All 32 ranks
 must run the same files and package versions. Never overwrite an existing run.
