@@ -321,13 +321,15 @@ static void register_apis(py::module_& m) {
         TORCH_CHECK(ticks.device() == handle.buffer.device() and ticks.is_contiguous() and
                     ticks.scalar_type() == torch::kInt64 and ticks.dim() == 2 and
                     ticks.size(0) == 16 and ticks.size(1) == 64, "invalid EP16 trace");
-        TORCH_CHECK(urma_workers == 0 or handle.allocation->urma != nullptr,
+        TORCH_CHECK(urma_workers == 0 or
+                    (handle.allocation->urma != nullptr and handle.allocation->urma->device_jetty_cache != nullptr),
                     "prepare URMA channels before sending");
         const c10::DeviceGuard guard(handle.buffer.device());
         const auto kernel = profile ? ep16_send::compile<true>() : ep16_send::compile<false>();
         jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = 16},
                     handle.buffer.data_ptr(), handle.buffer_offsets.data_ptr<int64_t>(),
                     handle.allocation->urma ? handle.allocation->urma->device_channels : nullptr,
+                    handle.allocation->urma ? handle.allocation->urma->device_jetty_cache : nullptr,
                     rank, urma_workers, ticks.data_ptr<int64_t>());
     });
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);

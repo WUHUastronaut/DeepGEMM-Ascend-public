@@ -13,7 +13,8 @@
 纯模式使用全部 16 个 worker。Hybrid 使用 8 个 URMA worker 与 8 个 MEM worker，
 每个 peer 两种路径各 12 行。每条路由只传一次。
 
-URMA 复用 DeepGEMM Jetty 与 HCCL/Hcomm 建链，两个 UB WQE stage，每门铃最多
+URMA 复用 DeepGEMM Jetty 与 HCCL/Hcomm 建链，通过 `UrmaChannels::device_jetty_cache`
+在预热首轮后热加载 `State<16>`（单次 MTE2 拉入 UB，与生产 `mega_moe` 一致），两个 UB WQE stage，每门铃最多
 8 个 WRITE，批末最后一个 WRITE 请求 CQE，最终排空 CQ。固定每核只有 12 个 WRITE，
 启动前检查 SQ 容量，无 SQ 空间等待循环。MEM 复用 SymmBuffer 映射与原生
 MTE2/MTE3，12 行（60 KiB）全部常驻独立 UB 槽，消除 MTE3→MTE2 credit 等待，

@@ -9,6 +9,7 @@
 namespace deep_gemm::ep16_send {
 constexpr uint32_t kWorkers = 16, kRows = 12, kBytes = 5120, kWords = 64;
 constexpr uint32_t kMemBatchRows = 4, kMemBatches = kRows / kMemBatchRows;
+constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 constexpr uint32_t kBufferBytes = (64 + kWorkers * kRows) * kBytes;
 static_assert(kRows % kMemBatchRows == 0);
 
@@ -42,14 +43,17 @@ struct Trace {
 };
 
 template <bool Profile>
-__aicore__ inline bool send_urma(__gm__ uint8_t* buf, __gm__ void* channels, uint32_t rank,
-                                uint32_t worker, Route route, Trace<Profile>& trace) {
+__aicore__ inline bool send_urma(__gm__ uint8_t* buf, __gm__ void* channels, __gm__ uint8_t* jetty_cache,
+                                uint32_t rank, uint32_t worker, Route route, Trace<Profile>& trace) {
+    constexpr uint32_t kStateBytes = aligned(static_cast<uint32_t>(sizeof(urma::State<16>)), kDataBlockBytes);
+    static_assert(kStateBytes <= kJettyCacheBytesPerCore);
     // Use raw UB storage as in the native communication kernel. State's
     // implicit C++ constructor has no UB address-space specialization.
-    __ubuf__ uint64_t state_words[sizeof(urma::State<16>) / sizeof(uint64_t)];
+    __ubuf__ uint64_t state_words[kStateBytes / sizeof(uint64_t)];
     auto* state = reinterpret_cast<__ubuf__ urma::State<16>*>(state_words);
     __ubuf__ uint64_t wqes[2 * 9 * 8];
-    urma::Jetty<16, 2, 9, kStage> jetty(state, wqes, channels, rank, worker);
+    auto* cache_gm = jetty_cache ? jetty_cache + static_cast<uint64_t>(worker) * kJettyCacheBytesPerCore : nullptr;
+    urma::Jetty<16, 2, 9, kStage> jetty(state, wqes, channels, rank, worker, cache_gm);
     if (!jetty.has_peer(route.peer) || state->sq_depth < kRows + 4 ||
         state->cq_depth < 2 || state->completed != state->completions)
         return false;
@@ -106,7 +110,8 @@ __aicore__ inline void send_mem(__gm__ uint8_t* buf, __gm__ int64_t* offsets, Ro
 
 template <bool Profile>
 __global__ __mix__(0, 1) void run(__gm__ uint8_t* buf, __gm__ int64_t* offsets, __gm__ void* channels,
-                                 uint32_t rank, uint32_t urma_workers, __gm__ int64_t* ticks) {
+                                 __gm__ uint8_t* jetty_cache, uint32_t rank, uint32_t urma_workers,
+                                 __gm__ int64_t* ticks) {
     asc_init();
     const uint32_t worker = asc_get_block_idx();
     auto* lane = ticks + worker * kWords;
@@ -114,7 +119,7 @@ __global__ __mix__(0, 1) void run(__gm__ uint8_t* buf, __gm__ int64_t* offsets, 
     Trace<Profile> trace{lane};
     const Route route(rank, worker);
     if (worker < urma_workers) {
-        if (!send_urma(buf, channels, rank, worker, route, trace))
+        if (!send_urma(buf, channels, jetty_cache, rank, worker, route, trace))
             return; // Missing end marker rejects the round on every rank.
     } else {
         send_mem(buf, offsets, route, trace);
