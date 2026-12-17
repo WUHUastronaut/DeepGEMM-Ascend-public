@@ -113,12 +113,14 @@ def main():
                     clock_package=getattr(align, "metadata", None),
                     torch=torch.__version__, torch_npu=torch_npu.__version__,
                     deep_gemm=deep_gemm.__file__,
-                    source_sha256={str(p.relative_to(Path(__file__).resolve().parents[2])):
-                                   hashlib.sha256(p.read_bytes()).hexdigest()
-                                   for p in [Path(__file__), Path(__file__).with_name("model.py"),
-                                             Path(__file__).with_name("alignment.py"),
-                                             Path(__file__).resolve().parents[2] /
-                                             "deep_gemm/include/deep_gemm/ep16_send.hpp"]})
+                    source_sha256={
+                        "tests/ep16_send/run.py": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                        "tests/ep16_send/model.py": hashlib.sha256(Path(__file__).with_name("model.py").read_bytes()).hexdigest(),
+                        "tests/ep16_send/alignment.py": hashlib.sha256(Path(__file__).with_name("alignment.py").read_bytes()).hexdigest(),
+                        "deep_gemm/include/deep_gemm/ep16_send.hpp": hashlib.sha256(
+                            (Path(deep_gemm.__file__).resolve().parent / "include/deep_gemm/ep16_send.hpp").read_bytes()
+                        ).hexdigest(),
+                    })
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     summaries = []
 

@@ -34,8 +34,6 @@ struct UrmaChannels {
     std::vector<std::string> names;
     const std::vector<uint32_t> rank_hosts;
     void* device_channels = nullptr;
-    void* device_jetty_cache = nullptr;
-    static constexpr size_t kJettyCacheBytesPerCore = 3200;
 
     UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
                  uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name,
@@ -239,13 +237,9 @@ struct UrmaChannels {
         const size_t num_table_bytes = table.size() * sizeof(ChannelHandle);
         DJ_ACL_CHECK(aclrtMalloc(&device_channels, num_table_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
         DJ_ACL_CHECK(aclrtMemcpy(device_channels, num_table_bytes, table.data(), num_table_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
-        const size_t num_cache_bytes = static_cast<size_t>(num_jetties) * kJettyCacheBytesPerCore;
-        DJ_ACL_CHECK(aclrtMalloc(&device_jetty_cache, num_cache_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
-        DJ_ACL_CHECK(aclrtMemset(device_jetty_cache, num_cache_bytes, 0, num_cache_bytes));
     }
 
     ~UrmaChannels() {
-        if (device_jetty_cache != nullptr) aclrtFree(device_jetty_cache);
         if (device_channels != nullptr) aclrtFree(device_channels);
         if (not channels.empty()) HcommChannelDestroy(channels.data(), channels.size());
         for (uint32_t lane = 0; lane < urma::kCombineNumLanes; ++lane) {

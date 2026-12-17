@@ -85,7 +85,9 @@ int main() {
         with tempfile.TemporaryDirectory() as tmp:
             cpp, exe = Path(tmp) / "route.cpp", Path(tmp) / "route"
             cpp.write_text(source)
-            subprocess.run(["g++", "-std=c++17", "-I" + str(root / "deep_gemm/include"),
+            include_dirs = [root / "tests/ep16_send/native/deep_gemm/include",
+                            root / "deep_gemm/include"]
+            subprocess.run(["g++", "-std=c++17", *sum((["-I", str(path)] for path in include_dirs), []),
                             str(cpp), "-o", str(exe)], check=True)
             observed = [tuple(map(int, row.split())) for row in
                         subprocess.check_output([str(exe)], text=True).splitlines()]

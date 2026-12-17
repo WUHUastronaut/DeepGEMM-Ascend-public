@@ -49,15 +49,19 @@ CPU 上可以检查场景与统计，不需要 torch。
     python3 tests/ep16_send/run.py --output /tmp/ep16-plan --dry-run
     python3 -m unittest discover -s tests/ep16_send -p test_cpu.py -v
 
-配置 CANN 后可单独编译两个设备 kernel 特化。
+配置 CANN 后，从仓库根目录 source 测试目录的编译脚本。脚本会在
+`tests/ep16_send/.build` 创建临时源码 overlay，将测试目录中的 native patch
+应用到 overlay，再编译测试专用 `_C` 扩展和两个设备 kernel 特化；仓库正式
+`csrc/`、`deep_gemm/` 源码不会被修改。也可以通过 `EP16_TEST_ROOT` 指定临时
+目录。脚本会安装随仓提供的 TileXR release wheel 到 overlay 的 `site` 目录。
 
-    bash tests/ep16_send/compile.sh
+    source tests/ep16_send/compile.sh
 
 在两台目标机上分别启动以下命令。NODE_RANK 分别为 0、1，MASTER_ADDR 是节点0可达地址。
 OUTPUT 是本次运行的新目录，两台机可以使用相同路径名。启动前确认目标16卡空闲，
 为进程设置本次 run ID，使用外层 controller 控制占用窗口及退出清理。
 
-    PYTHONPATH="$PWD" torchrun       --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK"       --master-addr="$MASTER_ADDR" --master-port=49530       tests/ep16_send/run.py --output "$OUTPUT"
+    PYTHONPATH="$EP16_TEST_ROOT:$EP16_TEST_ROOT/site" torchrun       --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK"       --master-addr="$MASTER_ADDR" --master-port=49530       "$EP16_TEST_ROOT/tests/ep16_send/run.py" --output "$OUTPUT"
 
 使用 TileXR wheel 时给上述命令追加以下参数。校时与业务使用独立端口。
 memory 后端通过平台提供的跨机 memory 能力校准，在该 POD 上需实际验证可达性。
