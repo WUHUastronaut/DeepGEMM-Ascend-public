@@ -95,7 +95,7 @@ Profile总时间分别为MEM26.231、URMA20.426、Hybrid27.573 μs。
 每rank目录有manifest、逐轮JSONL、profile原始记录、Trace、summary JSON及CSV。
 节点父目录的measure-harvest.json保存逐节点核对摘要和48份Trace的哈希。
 控制器目录中的 `result.json` 保存资源准入、运行状态和清理回执。
-原始大文件由运行环境按任务目录保存；提交只包含可复现的程序、契约和使用说明。
+原始大文件由运行环境按任务目录保存；提交只包含可复现的程序、接口约定和使用说明。
 
 两台分别执行README中的torchrun命令，并追加以下参数。
 

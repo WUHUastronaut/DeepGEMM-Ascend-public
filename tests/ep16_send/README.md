@@ -33,7 +33,7 @@ DeepGEMM 业务 kernel 仍使用自己的 JIT。选择 tilexr 后缺少包会直
 随仓 wheel 与安装说明见 [vendor/tilexr](vendor/tilexr/NOTICE.md)。该 wheel 的构建提交未确认，
 来源与 SHA256 保存在 provenance.json，原始使用说明及测试报告一并保留。
 
-校准与 deadline 生成发生在正式计时前，sleep_at 排入业务 current stream，
+校准与 deadline 生成发生在正式计时前，`sleep_at` 将等待任务加入业务 current stream，
 业务起始 event 与发送 kernel 紧随其后。错过 deadline 或 payload 错误会拒绝整轮，
 不会回退为未校时样本。跨 rank 的 reference 与频率必须一致。两套实现都不使用 Drift。
 跨卡 offset 和 RTT/2 指标不能证明物理同步精度。
