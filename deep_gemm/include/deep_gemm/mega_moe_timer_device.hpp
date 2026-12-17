@@ -13,11 +13,15 @@ class PipelineTimer {
     uint32_t counts_[DYNAMIC_TYPE_COUNT_ENUM]{};
 
     __aicore__ void write(uint32_t slot, bool end) {
-        asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end,
-                      static_cast<int64_t>(asc_get_system_cycle()));
+        mark(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end);
     }
 
 public:
+    // Single boundary for compact, caller-owned benchmark traces.
+    static __aicore__ void mark(__gm__ int64_t* slot) {
+        asc_store_dev(slot, static_cast<int64_t>(asc_get_system_cycle()));
+    }
+
     __aicore__ PipelineTimer(__gm__ int64_t* data, uint32_t lane) : data_(data), lane_(lane) {}
     __aicore__ void start(FixedTiming type) {
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)

@@ -21,6 +21,7 @@
 #include "../jit/jit.hpp"
 #include "../jit_kernels/mega_moe.hpp"
 #include "../jit_kernels/clock_align.hpp"
+#include "../jit_kernels/ep16_send.hpp"
 
 namespace deep_gemm::mega_moe {
 
@@ -304,6 +305,33 @@ static void register_apis(py::module_& m) {
         .def("_prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
+    m.def("_ep16_send_warmup", [] {
+        ep16_send::compile<false>();
+        ep16_send::compile<true>();
+    });
+    m.def("_ep16_send", [](const SymmBuffer& handle, uint32_t rank, uint32_t urma_workers,
+                           const torch::Tensor& ticks, bool profile) {
+        TORCH_CHECK(handle.buffer_ptrs.size() == 16 and rank < 16 and
+                    static_cast<uint64_t>(handle.buffer_ptrs[rank]) ==
+                    reinterpret_cast<uintptr_t>(handle.buffer.data_ptr()) and
+                    handle.buffer.nbytes() == (64 + 192) * 5120,
+                    "EP16 send requires its local rank and a dedicated 1280 KiB buffer");
+        TORCH_CHECK(urma_workers == 0 or urma_workers == 8 or urma_workers == 16,
+                    "URMA worker count must be 0, 8 or 16");
+        TORCH_CHECK(ticks.device() == handle.buffer.device() and ticks.is_contiguous() and
+                    ticks.scalar_type() == torch::kInt64 and ticks.dim() == 2 and
+                    ticks.size(0) == 16 and ticks.size(1) == 64, "invalid EP16 trace");
+        TORCH_CHECK(urma_workers == 0 or
+                    (handle.allocation->urma != nullptr and handle.allocation->urma->device_jetty_cache != nullptr),
+                    "prepare URMA channels before sending");
+        const c10::DeviceGuard guard(handle.buffer.device());
+        const auto kernel = profile ? ep16_send::compile<true>() : ep16_send::compile<false>();
+        jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = 16},
+                    handle.buffer.data_ptr(), handle.buffer_offsets.data_ptr<int64_t>(),
+                    handle.allocation->urma ? handle.allocation->urma->device_channels : nullptr,
+                    handle.allocation->urma ? handle.allocation->urma->device_jetty_cache : nullptr,
+                    rank, urma_workers, ticks.data_ptr<int64_t>());
+    });
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
     m.attr("_clock_align_samples") = clock_align::kSamples;
     m.def("_clock_align_warmup", [] {
