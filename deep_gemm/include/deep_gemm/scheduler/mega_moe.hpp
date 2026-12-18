@@ -1,9 +1,5 @@
 #pragma once
 
-#ifndef DEEP_GEMM_L1_LOOKAHEAD
-#define DEEP_GEMM_L1_LOOKAHEAD 2
-#endif
-
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -173,7 +169,7 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             if (not is_linear1 and l1_base < num_l1_tasks) {
                 const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
-                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? static_cast<uint32_t>(DEEP_GEMM_L1_LOOKAHEAD) * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }

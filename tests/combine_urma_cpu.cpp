@@ -176,59 +176,6 @@ static void test_pull_stages_budget() {
     assert(combine_urma_allow_early_submit(1024u));
 }
 
-static void test_cross_wave_combine_slice_geometry() {
-    assert(combine_slice_prefix_local_n(10u) == 8u);
-    assert(combine_slice_prefix_local_n(8u) == 6u);
-    assert(combine_slice_prefix_local_n(4u) == 2u);
-    assert(combine_slice_prefix_local_n(2u) == 0u);
-
-    assert(!combine_urma_slice_enabled(0u, true, true, false, true, 64u, 10u, 32u));
-    assert(combine_urma_slice_enabled(128u, true, true, false, true, 64u, 10u, 32u));
-    assert(combine_urma_slice_enabled(128u, true, true, false, true, 64u, 10u, 64u));
-    assert(combine_urma_slice_enabled(128u, true, true, false, true, 64u, 10u, 128u));
-    assert(!combine_urma_slice_enabled(128u, true, true, false, true, 64u, 10u, 256u));
-    assert(!combine_urma_slice_enabled(128u, true, true, true, true, 64u, 10u, 32u));
-    assert(!combine_urma_slice_enabled(128u, true, true, false, false, 64u, 10u, 32u));
-    assert(!combine_urma_slice_enabled(128u, true, true, false, true, 1u, 10u, 32u));
-
-    // Only blocks whose prefix finishes in an earlier wave than their tail should be sliced.
-    // For local_n=10, prefix=8, cores_per_domain=16: only b=4 (40..47 in W2, 48..49 in W3) and b=12 (120..127 in W7, 128..129 in W8).
-    for (uint32_t b = 0; b < 16; ++b) {
-        const bool expected = (b == 4u || b == 12u);
-        assert(combine_slice_block_is_cross_wave(b, 10u, 8u, 16u) == expected);
-    }
-
-    // Verify exact disjoint 512B-aligned byte coverage of a 10240B row across 2 locality domains.
-    constexpr uint32_t kDomains = 2u, kLocalN = 10u, kNBlockBytes = 512u;
-    constexpr uint32_t kRowBytes = kDomains * kLocalN * kNBlockBytes;
-    constexpr uint32_t kPrefixN = combine_slice_prefix_local_n(kLocalN);
-    constexpr uint32_t kDomainBytes = kLocalN * kNBlockBytes;
-    constexpr uint32_t kPrefixBytes = kPrefixN * kNBlockBytes;
-    constexpr uint32_t kTailBytes = (kLocalN - kPrefixN) * kNBlockBytes;
-    std::vector<uint32_t> covered(kRowBytes / kNBlockBytes, 0);
-    uint32_t wqes = 0, extra_wqes = 0;
-    for (uint32_t d = 0; d < kDomains; ++d) {
-        const uint32_t off = d * kDomainBytes;
-        assert(off % 512u == 0 && kPrefixBytes % 512u == 0);
-        for (uint32_t b = off; b < off + kPrefixBytes; b += kNBlockBytes)
-            ++covered[b / kNBlockBytes];
-        ++wqes;
-    }
-    extra_wqes += kDomains;
-    for (uint32_t d = 0; d < kDomains; ++d) {
-        const uint32_t off = d * kDomainBytes + kPrefixBytes;
-        assert(off % 512u == 0 && kTailBytes % 512u == 0);
-        for (uint32_t b = off; b < off + kTailBytes; b += kNBlockBytes)
-            ++covered[b / kNBlockBytes];
-        ++wqes;
-    }
-    extra_wqes += kDomains - 1u;
-    for (uint32_t c : covered)
-        assert(c == 1u);
-    // Logical row accounting: total WQEs minus extra slice WQEs == 1 logical row.
-    assert(wqes - extra_wqes == 1u);
-}
-
 int main() {
     test_perm_bijection_and_stagger();
     test_owned_rows_and_local_remote_partition();
@@ -236,6 +183,5 @@ int main() {
     test_dispatch_stagger_preserves_urma_lane_balance();
     test_ub_meta_cache_and_reduce_heuristics();
     test_pull_stages_budget();
-    test_cross_wave_combine_slice_geometry();
     return 0;
 }

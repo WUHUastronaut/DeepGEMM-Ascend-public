@@ -81,26 +81,4 @@ __aicore__ constexpr bool combine_urma_allow_early_submit(uint32_t num_tokens) {
     return num_tokens > 32u;
 }
 
-// Cross-wave prefix slice size (per-domain Linear2 N-blocks) for URMA Combine.
-// For H=5120 (local_n=10, 16 cores/domain), Wave 3 completes 8/10 N-blocks of Block 4 (4 KiB/domain = 80%).
-__aicore__ constexpr uint32_t combine_slice_prefix_local_n(uint32_t local_n) {
-    return local_n >= 4u ? (local_n - 2u) : 0u;
-}
-
-// True iff a block's prefix N-blocks finish in an earlier AIC wave than its tail N-blocks.
-__aicore__ constexpr bool combine_slice_block_is_cross_wave(uint32_t pool_block_idx, uint32_t local_n,
-                                                            uint32_t prefix_local_n, uint32_t cores_per_domain) {
-    if (prefix_local_n == 0u or prefix_local_n >= local_n or cores_per_domain == 0u)
-        return false;
-    const uint32_t block_base = pool_block_idx * local_n;
-    return (block_base + prefix_local_n - 1u) / cores_per_domain < (block_base + local_n - 1u) / cores_per_domain;
-}
-
-__aicore__ constexpr bool combine_urma_slice_enabled(uint32_t max_tokens, bool low_latency, bool sentinel,
-                                                     bool native_a4, bool pod_union_off, uint32_t num_ranks,
-                                                     uint32_t local_n, uint32_t num_tokens) {
-    return max_tokens > 0u and low_latency and sentinel and not native_a4 and pod_union_off and
-        num_ranks > 1u and combine_slice_prefix_local_n(local_n) > 0u and num_tokens <= max_tokens;
-}
-
 } // namespace deep_gemm::mega_moe::comm
